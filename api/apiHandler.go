@@ -149,6 +149,8 @@ func (a *APIHandler) getHandler(c *gin.Context) {
 		a.ApiService.GetFrpServerStatus(c)
 	case "frp_logs":
 		a.ApiService.GetFrpLogs(c)
+	case "singbox-config":
+		a.ApiService.GetSingboxConfig(c)
 	default:
 		jsonMsg(c, "failed", common.NewError("unknown action: ", action))
 	}
