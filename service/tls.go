@@ -5,6 +5,7 @@ import (
 
 	"github.com/alireza0/s-ui/database"
 	"github.com/alireza0/s-ui/database/model"
+	"github.com/alireza0/s-ui/util"
 	"github.com/alireza0/s-ui/util/common"
 
 	"gorm.io/gorm"
@@ -36,6 +37,14 @@ func (s *TlsService) Save(tx *gorm.DB, action string, data json.RawMessage, host
 		if err != nil {
 			return err
 		}
+		if action == "edit" {
+			// An edit needs its row: tx.Save would insert a deleted TLS config again
+			err = tx.Model(model.Tls{}).Select("id").Where("id = ?", tls.Id).First(&tls.Id).Error
+			if err != nil {
+				return err
+			}
+		}
+		setCertFingerprint(&tls)
 		err = tx.Save(&tls).Error
 		if err != nil {
 			return err
@@ -43,6 +52,13 @@ func (s *TlsService) Save(tx *gorm.DB, action string, data json.RawMessage, host
 		if action == "edit" {
 			var inbounds []model.Inbound
 			err = tx.Model(model.Inbound{}).Preload("Tls").Where("tls_id = ?", tls.Id).Find(&inbounds).Error
+			if err != nil {
+				return err
+			}
+			// Looked up ahead of any restart: a rollback undoes the database only,
+			// not an inbound the core is already running with the edited pair
+			var serviceIds []uint
+			err = tx.Model(model.Service{}).Where("tls_id = ?", tls.Id).Pluck("id", &serviceIds).Error
 			if err != nil {
 				return err
 			}
@@ -63,11 +79,6 @@ func (s *TlsService) Save(tx *gorm.DB, action string, data json.RawMessage, host
 				if err != nil {
 					return err
 				}
-			}
-			var serviceIds []uint
-			err = tx.Model(model.Service{}).Where("tls_id = ?", tls.Id).Scan(&serviceIds).Error
-			if err != nil {
-				return err
 			}
 			if len(serviceIds) > 0 {
 				err = s.ServicesService.RestartServices(tx, serviceIds)
@@ -102,4 +113,44 @@ func (s *TlsService) Save(tx *gorm.DB, action string, data json.RawMessage, host
 	}
 
 	return nil
+}
+
+func setCertFingerprint(t *model.Tls) {
+	var server map[string]interface{}
+	if len(t.Server) > 0 {
+		_ = json.Unmarshal(t.Server, &server)
+	}
+
+	pin := ""
+	isReality := false
+	if r, ok := server["reality"].(map[string]interface{}); ok {
+		isReality, _ = r["enabled"].(bool)
+	}
+	if !isReality {
+		if certPEM := util.CertPEMFromTLS(server); util.CertIsSelfSigned(certPEM) {
+			pin = util.CertPublicKeySha256(certPEM)
+		}
+	}
+
+	var client map[string]interface{}
+	if len(t.Client) > 0 {
+		if err := json.Unmarshal(t.Client, &client); err != nil {
+			return
+		}
+	}
+	if client == nil {
+		client = map[string]interface{}{}
+	}
+
+	if pin != "" {
+		client["certificate_public_key_sha256"] = []string{pin}
+		delete(client, "certificate")
+		delete(client, "certificate_path")
+	} else {
+		delete(client, "certificate_public_key_sha256")
+	}
+
+	if newClient, err := json.MarshalIndent(client, "", "  "); err == nil {
+		t.Client = newClient
+	}
 }

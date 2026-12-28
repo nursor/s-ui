@@ -1,27 +1,12 @@
-.DS_Store
-dist/
-release/
-backup/
-bin/
-db/
-sui
-web/html
-main
-tmp
-.sync*
-*.tar.gz
-
-# local env files
-.env.local
-.env.*.local
-
-# Log files
-*.log*
-.cache
-
-# Editor directories and files
-.idea
-.vscode
+# Secrets and local state must never enter the build context: everything here
+# is readable by every layer and ends up in the image history.
+.git
+.github
+cert/
+*.pem
+*.key
+*.crt
+.env
 
 # 排除前端依赖和构建产物
 frontend-src/node_modules

@@ -1,41 +1,18 @@
-# ============================================
-# 阶段1: 前端构建
-# ============================================
-FROM node:20-alpine AS frontend-builder
-
-WORKDIR /frontend
-
-# 先复制依赖文件（利用Docker层缓存）
-COPY frontend-src/package*.json ./
-COPY frontend-src/tsconfig*.json ./
-COPY frontend-src/vite.config.mts ./
-
-# 安装依赖
-RUN npm ci
-
-# 复制源码并构建
-COPY frontend-src/index.html ./
-COPY frontend-src/src ./src
-COPY frontend-src/public ./public
-COPY frontend-src/media ./media
-
-RUN npm run build:vite && \
-    ls -lah dist/ && \
-    test -f dist/index.html || (echo "前端构建失败" && exit 1)
-
-# ============================================
-# 阶段2: 后端构建
-# ============================================
-FROM golang:1.25-alpine AS backend-builder
-
+FROM --platform=$BUILDPLATFORM node:26-alpine AS front-builder
 WORKDIR /app
+COPY frontend/ ./
+RUN npm ci && npm run build
 
+FROM golang:1.27-alpine AS backend-builder
+WORKDIR /app
+ARG TARGETARCH
+ARG TARGETVARIANT
 ENV CGO_ENABLED=1
 ENV CGO_CFLAGS="-D_LARGEFILE64_SOURCE"
+ENV GOARCH=$TARGETARCH
 
-# 装构建依赖
-RUN sed -i 's/dl-cdn.alpinelinux.org/mirrors.tuna.tsinghua.edu.cn/g' /etc/apk/repositories
-RUN apk update && apk add --no-cache \
+RUN apk upgrade --no-cache --scripts=no apk-tools && \
+    apk add --no-cache \
     gcc \
     musl-dev \
     libc-dev \
@@ -43,52 +20,52 @@ RUN apk update && apk add --no-cache \
     git \
     wget \
     unzip \
-    bash
+    bash \
+    curl
 
 ENV CC=gcc
 
-# Go模块依赖（利用缓存）
+# Modules in their own layer, so a source-only change keeps them cached.
 COPY go.mod go.sum ./
-RUN go mod download -x
+RUN go mod download
 
-# 先从前端构建器复制构建产物到临时位置
-COPY --from=frontend-builder /frontend/dist /tmp/frontend-dist
+# libcronet ships inside the cronet-go lib module pinned in go.mod, so
+# copy it out of the module cache: the library is exactly the go.mod
+# version and go.sum has already verified it. (It used to be fetched
+# from releases/latest with no verification at all.)
+RUN CRONET_DIR=$(go list -m -f '{{.Dir}}' github.com/sagernet/cronet-go/lib/linux_${TARGETARCH}) && \
+    cp "$CRONET_DIR/libcronet.so" ./libcronet.so && \
+    chmod 755 ./libcronet.so
 
-# 复制源码（但排除 web/html 目录，因为我们要用前端构建的）
 COPY . .
+COPY --from=front-builder /app/dist/ /app/web/html/
 
-# 将前端构建产物移动到正确位置（在 go build 之前！）
-RUN mkdir -p /app/web/html && \
-    cp -r /tmp/frontend-dist/* /app/web/html/ && \
-    ls -lah /app/web/html/ && \
-    test -f /app/web/html/index.html || (echo "错误: index.html 不存在" && exit 1)
+RUN if [ "$TARGETARCH" = "arm" ]; then export GOARM=7; [ "$TARGETVARIANT" = "v6" ] && export GOARM=6; fi; \
+    . ./build-tags.sh && \
+    TAGS=$(tags_for docker) && \
+    LDFLAGS=$(ldflags_for docker) && \
+    go build -ldflags="$LDFLAGS" -tags "$TAGS" -o sui main.go
 
-# 构建 Go 应用（现在 go:embed 可以正确嵌入 web/html/ 的内容）
-RUN go build -v -ldflags="-w -s" \
-    -tags "with_quic,with_grpc,with_utls,with_acme,with_gvisor" \
-    -o sui main.go
-
-FROM alpine:latest
-LABEL org.opencontainers.image.authors="any@gmail.com"
+FROM alpine:3
+LABEL org.opencontainers.image.authors="alireza7@gmail.com"
 ENV TZ=Asia/Tehran
-ENV SUI_DB_TYPE=mysql
-ENV SUI_DB_HOST=172.16.238.2
-ENV SUI_DB_PORT=30409
-ENV SUI_DB_USER=root
-ENV SUI_DB_PASSWORD=asd123456
-ENV SUI_DB_NAME=sui
-
-
 WORKDIR /app
-RUN sed -i 's/dl-cdn.alpinelinux.org/mirrors.tuna.tsinghua.edu.cn/g' /etc/apk/repositories
-RUN apk add --no-cache --update ca-certificates tzdata bash nginx nginx-mod-stream certbot certbot-nginx openssl nftables 2>/dev/null || \
-    apk add --no-cache --repository=http://dl-cdn.alpinelinux.org/alpine/edge/main nginx-mod-stream || \
-    (echo "错误: 无法安装nginx-mod-stream模块" && exit 1)
-
-# Set up auto-renewal cron job (every day at 3am)
-RUN echo "0 3 * * * certbot renew --quiet --post-hook 'nginx -s reload'" >> /var/spool/cron/crontabs/root
-COPY --from=backend-builder /app/sui /app/
-COPY --from=backend-builder /app/nginx.conf /app/
-COPY --from=backend-builder /app/nginx-main.conf /etc/nginx/nginx.conf
+RUN set -ex && apk upgrade --no-cache --scripts=no apk-tools && \
+    apk add --no-cache --upgrade bash ca-certificates nftables su-exec && \
+    addgroup -S -g 10001 sui && \
+    adduser -S -u 10001 -G sui -h /app -s /sbin/nologin sui
+COPY --from=backend-builder /app/sui /app/libcronet.so /app/
 COPY entrypoint.sh /app/
+
+# Asks the binary, which reads the port the operator actually configured. A
+# check with the port written in here goes red the moment they change it in the
+# panel, and an orchestrator then kills a container that was working.
+HEALTHCHECK --interval=30s --timeout=5s --start-period=20s --retries=3 \
+    CMD ["./sui", "healthcheck"]
+
+# The container still starts as root by default: a TUN inbound needs
+# CAP_NET_ADMIN in the process's permitted set, and a panel port below 1024
+# needs CAP_NET_BIND_SERVICE. Flipping the default would break both, silently,
+# on every existing deployment. Set SUI_UID (and optionally SUI_GID) to have
+# entrypoint.sh hand over to an unprivileged user instead -- see entrypoint.sh.
 ENTRYPOINT [ "./entrypoint.sh" ]

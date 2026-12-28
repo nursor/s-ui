@@ -1,10 +1,8 @@
 package sub
 
 import (
-	"crypto/tls"
 	"encoding/json"
-	"io"
-	"net/http"
+	"fmt"
 	"strings"
 
 	"github.com/alireza0/s-ui/logger"
@@ -20,6 +18,33 @@ type Link struct {
 type LinkService struct {
 }
 
+// maxOutboundDepth is the number of levels an external outbound may nest. The
+// deepest shape handled here, an XHTTP transport carrying Xray download
+// settings, uses half of that. Both the JSON and the Clash subscription are
+// written indented, so every level adds to every line below it -- a provider
+// that nested one value thousands of levels deep made tens of kilobytes grow
+// into hundreds of megabytes, and the process ran out of memory.
+const maxOutboundDepth = 16
+
+// nestsWithin reports whether every value in v is at most depth levels down.
+func nestsWithin(v interface{}, depth int) bool {
+	switch value := v.(type) {
+	case map[string]interface{}:
+		for _, item := range value {
+			if depth == 0 || !nestsWithin(item, depth-1) {
+				return false
+			}
+		}
+	case []interface{}:
+		for _, item := range value {
+			if depth == 0 || !nestsWithin(item, depth-1) {
+				return false
+			}
+		}
+	}
+	return true
+}
+
 func (s *LinkService) GetLinks(linkJson *json.RawMessage, types string, clientInfo string) []string {
 	links := []Link{}
 	var result []string
@@ -32,7 +57,8 @@ func (s *LinkService) GetLinks(linkJson *json.RawMessage, types string, clientIn
 		case "external":
 			result = append(result, link.Uri)
 		case "sub":
-			result = append(result, s.getExternalSub(link.Uri)...)
+			subLinks := util.GetExternalLink(link.Uri)
+			result = append(result, strings.Split(subLinks, "\n")...)
 		case "local":
 			if types == "all" {
 				result = append(result, s.addClientInfo(link.Uri, clientInfo))
@@ -40,6 +66,77 @@ func (s *LinkService) GetLinks(linkJson *json.RawMessage, types string, clientIn
 		}
 	}
 	return result
+}
+
+func (s *LinkService) GetExternalOutbounds(linkJson *json.RawMessage) ([]map[string]interface{}, []string) {
+	return s.getExternalOutbounds(linkJson, false)
+}
+
+func (s *LinkService) GetExternalOutboundsForClash(linkJson *json.RawMessage) ([]map[string]interface{}, []string) {
+	return s.getExternalOutbounds(linkJson, true)
+}
+
+func (s *LinkService) getExternalOutbounds(linkJson *json.RawMessage, forClash bool) ([]map[string]interface{}, []string) {
+	links := []Link{}
+	err := json.Unmarshal(*linkJson, &links)
+	if err != nil {
+		return nil, nil
+	}
+
+	var outbounds []map[string]interface{}
+	var tags []string
+	parseOutbound := util.GetOutbound
+	parseSub := util.GetExternalSub
+	if forClash {
+		parseOutbound = util.GetOutboundForClash
+		parseSub = util.GetExternalSubForClash
+	}
+
+	for _, link := range links {
+		switch link.Type {
+		case "external":
+			outbound, tag, err := parseOutbound(link.Uri, 0)
+			if err == nil && outbound != nil && len(tag) > 0 && nestsWithin(*outbound, maxOutboundDepth) {
+				outbounds = append(outbounds, *outbound)
+				tags = append(tags, tag)
+			}
+		case "sub":
+			subOutbounds, err := parseSub(link.Uri)
+			if err != nil {
+				logger.Warning("sub: Error getting external sub:", err)
+				continue
+			}
+			tooDeep := 0
+			for _, outbound := range subOutbounds {
+				if !nestsWithin(outbound, maxOutboundDepth) {
+					tooDeep++
+					continue
+				}
+				if tag, _ := outbound["tag"].(string); len(tag) > 0 {
+					outbounds = append(outbounds, outbound)
+					tags = append(tags, tag)
+				}
+			}
+			if tooDeep > 0 {
+				logger.Warningf("sub: skipped %d external outbounds nested deeper than %d levels", tooDeep, maxOutboundDepth)
+			}
+		}
+	}
+
+	// Make tags unique; sing-box and clash reject duplicate tags/names.
+	seen := make(map[string]int)
+	for i, tag := range tags {
+		if n := seen[tag]; n > 0 {
+			newTag := fmt.Sprintf("%s-%d", tag, n)
+			seen[tag] = n + 1
+			tags[i] = newTag
+			outbounds[i]["tag"] = newTag
+		} else {
+			seen[tag] = 1
+		}
+	}
+
+	return outbounds, tags
 }
 
 func (s *LinkService) addClientInfo(uri string, clientInfo string) string {
@@ -63,7 +160,10 @@ func (s *LinkService) addClientInfo(uri string, clientInfo string) string {
 			logger.Warning("sub: Error decoding vmess content:", err)
 			return uri
 		}
-		vmessJson["ps"] = vmessJson["ps"].(string) + clientInfo
+		// A vmess link with no "ps", or one whose "ps" is not a string, used
+		// to panic here and take down the whole subscription response.
+		ps, _ := vmessJson["ps"].(string)
+		vmessJson["ps"] = ps + clientInfo
 		result, err := json.MarshalIndent(vmessJson, "", "  ")
 		if err != nil {
 			logger.Warning("sub: Error decoding vmess + clientInfo content:", err)
@@ -73,32 +173,4 @@ func (s *LinkService) addClientInfo(uri string, clientInfo string) string {
 	default:
 		return uri + clientInfo
 	}
-}
-
-func (s *LinkService) getExternalSub(url string) []string {
-	tr := &http.Transport{
-		TLSClientConfig: &tls.Config{InsecureSkipVerify: true},
-	}
-
-	client := &http.Client{Transport: tr}
-
-	// Make the HTTP request
-	response, err := client.Get(url)
-	if err != nil {
-		logger.Warning("sub: Error making HTTP request:", err)
-		return nil
-	}
-	defer response.Body.Close()
-
-	// Read the response body
-	body, err := io.ReadAll(response.Body)
-	if err != nil {
-		logger.Warning("sub: Error reading response body:", err)
-		return nil
-	}
-
-	// Convert if the content is Base64 encoded
-	links := util.StrOrBase64Encoded(string(body))
-	return strings.Split(links, "\n")
-
 }

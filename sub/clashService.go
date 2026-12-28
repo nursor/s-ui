@@ -1,8 +1,11 @@
 package sub
 
 import (
+	"encoding/json"
+	"regexp"
 	"strings"
 
+	"github.com/alireza0/s-ui/database/model"
 	"github.com/alireza0/s-ui/logger"
 	"github.com/alireza0/s-ui/service"
 	"github.com/alireza0/s-ui/util"
@@ -61,46 +64,111 @@ const ProxyGroups = `- name: Proxy
   tolerance: 50
 `
 
+// asBool reads a JSON bool without asserting. sing-box options reach here as
+// map[string]interface{} straight from the database, where a key can be absent,
+// null, or a string from an older schema -- and a bare assertion on any of
+// those panics inside the subscription handler.
+func asBool(v interface{}) bool {
+	b, _ := v.(bool)
+	return b
+}
+
+// scalar hands back a string, a number or a bool and nothing else. The nodes of
+// an external subscription reach the converter the way their provider wrote
+// them, and none of the Clash fields read through here holds an object or a
+// list -- copied over untouched, yaml.Marshal writes the whole of it out and
+// needs many times its size in memory to do so.
+func scalar(v interface{}) interface{} {
+	switch v.(type) {
+	case string, bool, int, float64:
+		return v
+	}
+	return nil
+}
+
 func (s *ClashService) GetClash(subId string) (*string, []string, error) {
 
 	client, inDatas, err := s.getData(subId)
 	if err != nil {
 		return nil, nil, err
 	}
+	restorePinnedCertificates(inDatas)
 
-	outbounds, outTags, err := s.getOutbounds(client.Config, inDatas)
+	outbounds, outTags, err := s.getOutbounds(client.Config, inDatas, nodeRemark(&s.SettingService, client))
 	if err != nil {
 		return nil, nil, err
 	}
 
-	links := s.LinkService.GetLinks(&client.Links, "external", "")
-	tagNumEnable := 0
-	if len(links) > 1 {
-		tagNumEnable = 1
-	}
-	for index, link := range links {
-		json, tag, err := util.GetOutbound(link, (index+1)*tagNumEnable)
-		if err == nil && len(tag) > 0 {
-			*outbounds = append(*outbounds, *json)
-			*outTags = append(*outTags, tag)
-		}
+	basicConfig, err := s.getClashConfig()
+	if err != nil || len(basicConfig) == 0 {
+		basicConfig = basicClashConfig
 	}
 
-	othersStr, err := s.getClashConfig()
-	if err != nil || len(othersStr) == 0 {
-		othersStr = basicClashConfig
-	}
+	extOutbounds, extTags := s.LinkService.GetExternalOutboundsForClash(&client.Links)
+	renameTakenTags(extOutbounds, extTags, append(clashTakenNames(basicConfig), *outTags...))
+	*outbounds = append(*outbounds, extOutbounds...)
+	*outTags = append(*outTags, extTags...)
 
-	result, err := s.ConvertToClashMeta(outbounds)
+	resultStr, err := s.ConvertToClashMeta(outbounds, basicConfig)
 	if err != nil {
 		return nil, nil, err
 	}
-	resultStr := othersStr + "\n" + string(result)
 
 	updateInterval, _ := s.SettingService.GetSubUpdates()
 	headers := util.GetHeaders(client, updateInterval)
 
 	return &resultStr, headers, nil
+}
+
+// restorePinnedCertificates puts the server certificate back into the out_json
+// of every pinned inbound. addTls omits it there because sing-box rejects a
+// certificate alongside certificate_public_key_sha256, yet Clash's fingerprint
+// hashes the whole certificate, not its public key, and so needs the
+// certificate -- read from the server half, like prepareTls does for links.
+// Lacking it, a self-signed inbound was served with skip-cert-verify and no
+// pin. Only this request's copies change; nothing is written to the database.
+func restorePinnedCertificates(inbounds []*model.Inbound) {
+	for _, inbound := range inbounds {
+		if inbound.Tls == nil {
+			continue
+		}
+		var outJson, tlsServer map[string]interface{}
+		if json.Unmarshal(inbound.OutJson, &outJson) != nil || json.Unmarshal(inbound.Tls.Server, &tlsServer) != nil {
+			continue
+		}
+		tls, _ := outJson["tls"].(map[string]interface{})
+		if tls["certificate_public_key_sha256"] == nil {
+			continue
+		}
+		certPEM := util.CertPEMFromTLS(tlsServer)
+		if certPEM == "" {
+			continue
+		}
+		tls["certificate"] = certPEM
+		if restored, err := json.Marshal(outJson); err == nil {
+			inbound.OutJson = restored
+		}
+	}
+}
+
+// clashTakenNames returns the names that exist in a Clash profile before the
+// nodes are put in: the policies Mihomo has built in, the default groups, and
+// whatever proxies and groups the template defines. Mihomo keeps proxies and
+// groups in a single namespace, so both count.
+func clashTakenNames(basicConfig string) []string {
+	names := []string{"DIRECT", "REJECT", "REJECT-DROP", "PASS", "COMPATIBLE", "GLOBAL", "Proxy", "Auto"}
+	var template map[string]interface{}
+	if err := yaml.Unmarshal([]byte(basicConfig), &template); err != nil {
+		return names
+	}
+	for _, key := range []string{"proxies", "proxy-groups"} {
+		for _, item := range proxyGroupList(template[key]) {
+			if name, ok := item["name"].(string); ok {
+				names = append(names, name)
+			}
+		}
+	}
+	return names
 }
 
 func (s *ClashService) getClashConfig() (string, error) {
@@ -112,25 +180,34 @@ func (s *ClashService) getClashConfig() (string, error) {
 	return subClashExt, nil
 }
 
-func (s *ClashService) ConvertToClashMeta(outbounds *[]map[string]interface{}) ([]byte, error) {
+func (s *ClashService) ConvertToClashMeta(outbounds *[]map[string]interface{}, basicConfig string) (string, error) {
 	var proxies []interface{}
 	proxyTags := make([]string, 0)
+	defaultUdp, _ := s.SettingService.GetSubClashUdp()
 	for _, obMap := range *outbounds {
 
 		t, _ := obMap["type"].(string)
 		if t == "selector" || t == "urltest" || t == "direct" {
 			continue
 		}
+		// Clash has no hysteria realm, and without it there is no address to
+		// reach the server at.
+		if _, viaRealm := obMap["realm"]; viaRealm {
+			continue
+		}
 
 		proxy := make(map[string]interface{})
 		proxy["name"] = obMap["tag"]
 		proxy["type"] = t
-		proxy["server"] = obMap["server"]
-		proxy["port"] = obMap["server_port"]
+
+		server, _ := obMap["server"].(string)
+		proxy["server"] = util.NormalizeHost(server)
+
+		proxy["port"] = scalar(obMap["server_port"])
 
 		switch t {
 		case "vmess", "vless", "tuic":
-			proxy["uuid"] = obMap["uuid"]
+			proxy["uuid"] = scalar(obMap["uuid"])
 			if t == "vmess" {
 				if alterId, ok := obMap["alter_id"].(float64); ok {
 					proxy["alterId"] = int(alterId)
@@ -143,46 +220,60 @@ func (s *ClashService) ConvertToClashMeta(outbounds *[]map[string]interface{}) (
 				if flow, ok := obMap["flow"].(string); ok {
 					proxy["flow"] = flow
 				}
+				if encryption, ok := obMap["encryption"].(string); ok && encryption != "" {
+					proxy["encryption"] = encryption
+				}
 			}
 			if t == "tuic" {
-				proxy["password"] = obMap["password"]
+				proxy["password"] = scalar(obMap["password"])
 				if congestion_control, ok := obMap["congestion_control"].(string); ok {
 					proxy["congestion-controller"] = congestion_control
 				}
 			}
 		case "trojan":
-			proxy["password"] = obMap["password"]
+			proxy["password"] = scalar(obMap["password"])
 		case "socks", "http":
 			if t == "socks" {
 				proxy["type"] = "socks5"
 			}
-			proxy["username"] = obMap["username"]
-			proxy["password"] = obMap["password"]
+			proxy["username"] = scalar(obMap["username"])
+			proxy["password"] = scalar(obMap["password"])
 		case "hysteria", "hysteria2":
 			if _, ok := obMap["up_mbps"].(float64); ok {
 				proxy["up"] = obMap["up_mbps"]
-			} else {
-				proxy["up"] = 1000
 			}
 			if _, ok := obMap["down_mbps"].(float64); ok {
 				proxy["down"] = obMap["down_mbps"]
-			} else {
-				proxy["down"] = 1000
 			}
 			if t == "hysteria" {
-				proxy["auth-str"] = obMap["auth_str"]
+				proxy["auth-str"] = scalar(obMap["auth_str"])
 				if obfs, ok := obMap["obfs"].(string); ok {
 					proxy["obfs"] = obfs
 				}
 			} else {
-				proxy["password"] = obMap["password"]
+				proxy["password"] = scalar(obMap["password"])
+				if profile, ok := obMap["bbr_profile"].(string); ok && profile != "" {
+					proxy["bbr-profile"] = profile
+				}
 				if obfs, ok := obMap["obfs"].(map[string]interface{}); ok {
-					proxy["obfs"] = obfs["type"]
-					proxy["obfs-password"] = obfs["password"]
+					proxy["obfs"] = scalar(obfs["type"])
+					proxy["obfs-password"] = scalar(obfs["password"])
+					for _, bound := range []string{"min", "max"} {
+						var size int
+						switch value := obfs[bound+"_packet_size"].(type) {
+						case int:
+							size = value
+						case float64:
+							size = int(value)
+						}
+						if size > 0 {
+							proxy["obfs-"+bound+"-packet-size"] = size
+						}
+					}
 				}
 			}
 
-			if portLists, ok := obMap["server_ports"].([]interface{}); ok {
+			if portLists, ok := obMap["server_ports"].([]interface{}); ok && len(portLists) > 0 {
 				var ports []string
 				for _, portList := range portLists {
 					portRange, _ := portList.(string)
@@ -191,15 +282,11 @@ func (s *ClashService) ConvertToClashMeta(outbounds *[]map[string]interface{}) (
 				proxy["ports"] = strings.Join(ports, ",")
 			}
 		case "anytls":
-			proxy["password"] = obMap["password"]
-			if tls, ok := obMap["tls"].(map[string]interface{}); ok {
-				proxy["sni"] = tls["server_name"]
-				proxy["skip-cert-verify"] = tls["insecure"]
-			}
+			proxy["password"] = scalar(obMap["password"])
 		case "shadowsocks":
 			proxy["type"] = "ss"
-			proxy["cipher"] = obMap["method"]
-			proxy["password"] = obMap["password"]
+			proxy["cipher"] = scalar(obMap["method"])
+			proxy["password"] = scalar(obMap["password"])
 			if network, ok := obMap["network"].(string); ok && network != "tcp" {
 				proxy["udp"] = true
 			}
@@ -208,6 +295,17 @@ func (s *ClashService) ConvertToClashMeta(outbounds *[]map[string]interface{}) (
 			}
 		default:
 			continue
+		}
+
+		// Mihomo keeps UDP off unless the proxy opts in
+		if defaultUdp {
+			switch proxy["type"] {
+			case "vmess", "vless":
+				proxy["udp"] = true
+				proxy["packet-encoding"] = "xudp"
+			case "trojan", "ss", "socks5", "anytls":
+				proxy["udp"] = true
+			}
 		}
 
 		// TLS params
@@ -219,15 +317,24 @@ func (s *ClashService) ConvertToClashMeta(outbounds *[]map[string]interface{}) (
 			}
 		}
 		if isTls {
-			proxy["tls"] = tls["enabled"]
+			proxy["tls"] = scalar(tls["enabled"])
 
-			// ALPN if exists
-			if alpn, ok := tls["alpn"].([]interface{}); ok {
-				proxy["alpn"] = alpn
+			switch t {
+			case "hysteria", "hysteria2", "tuic":
+				proxy["alpn"] = []string{"h3"}
+			default:
+				switch alpn := tls["alpn"].(type) {
+				case []string, []interface{}:
+					// Strings only; an external node may have put anything in the list.
+					proxy["alpn"] = proxyNames(alpn)
+				}
 			}
 
 			// Add reality if exists
-			if reality, ok := tls["reality"].(map[string]interface{}); ok && reality["enabled"].(bool) {
+			// Comma-ok on enabled as well: a config written by hand, or one
+			// carried over from an older schema, can leave the key absent and
+			// the bare assertion took the subscription endpoint down.
+			if reality, ok := tls["reality"].(map[string]interface{}); ok && asBool(reality["enabled"]) {
 				reality_opts := make(map[string]interface{})
 				if pbk, ok := reality["public_key"].(string); ok {
 					reality_opts["public-key"] = pbk
@@ -245,27 +352,33 @@ func (s *ClashService) ConvertToClashMeta(outbounds *[]map[string]interface{}) (
 				}
 			}
 			if sni, ok := tls["server_name"].(string); ok {
-				if t == "http" {
-					proxy["sni"] = sni
-				} else {
+				if t == "vless" || t == "vmess" {
 					proxy["servername"] = sni
+				} else {
+					proxy["sni"] = sni
 				}
 			}
 			if insecure, ok := tls["insecure"].(bool); ok && insecure {
 				proxy["skip-cert-verify"] = insecure
 			}
+			if fp := util.CertSha256Hex(util.CertPEMFromTLS(tls)); fp != "" {
+				proxy["fingerprint"] = fp
+			} else if pin, ok := tls["pinSHA256"].(string); ok && pin != "" {
+				// an external link's own pin, set by util.GetOutboundForClash
+				proxy["fingerprint"] = pin
+			}
 			// ech outbounds
-			if ech, ok := tls["ech"].(interface{}); ok {
-				ech_data, _ := ech.(map[string]interface{})
-				ech_config, _ := ech_data["config"].([]interface{})
-				ech_string := ""
-				for i := 1; i < len(ech_config)-1; i++ {
-					ech_string += ech_config[i].(string)
+			if ech, ok := tls["ech"].(map[string]interface{}); ok && asBool(ech["enabled"]) {
+				// Mihomo takes the bare base64 ECHConfigList, without the PEM
+				// armour lines the panel stores around it.
+				echOpts := map[string]interface{}{"enable": true}
+				if config := util.ECHConfigBase64(ech["config"]); config != "" {
+					echOpts["config"] = config
 				}
-				proxy["ech-opts"] = map[string]interface{}{
-					"enable": true,
-					"config": ech_string,
+				if name, ok := ech["query_server_name"].(string); ok && name != "" {
+					echOpts["query-server-name"] = name
 				}
+				proxy["ech-opts"] = echOpts
 			}
 		}
 
@@ -275,13 +388,13 @@ func (s *ClashService) ConvertToClashMeta(outbounds *[]map[string]interface{}) (
 			switch tt {
 			case "http":
 				httpOpts := make(map[string]interface{})
-				if path, ok := transport["path"].([]interface{}); ok {
-					httpOpts["path"] = path[0]
+				if path, ok := transport["path"].([]interface{}); ok && len(path) > 0 {
+					httpOpts["path"] = scalar(path[0])
 				} else if path, ok := transport["path"].(string); ok {
 					httpOpts["path"] = path
 				}
-				if host, ok := transport["host"].([]interface{}); ok {
-					httpOpts["host"] = host[0]
+				if host, ok := transport["host"].([]interface{}); ok && len(host) > 0 {
+					httpOpts["host"] = scalar(host[0])
 				}
 				if isTls {
 					proxy["network"] = "h2"
@@ -296,16 +409,50 @@ func (s *ClashService) ConvertToClashMeta(outbounds *[]map[string]interface{}) (
 				if path, ok := transport["path"].(string); ok {
 					wsOpts["path"] = path
 				}
-				if headers, ok := transport["headers"].([]interface{}); ok {
-					wsOpts["headers"] = headers
+				wsHeaders := make(map[string]interface{})
+				// A server may require any of the headers. Clash takes one value
+				// for each, so the first one of a list is used. Host is spelled one
+				// way so the fallback below cannot add a second one.
+				if headers, ok := transport["headers"].(map[string]interface{}); ok {
+					for name, v := range headers {
+						if strings.EqualFold(name, "Host") {
+							name = "Host"
+						}
+						if arr, ok := v.([]interface{}); ok {
+							if len(arr) > 0 {
+								wsHeaders[name] = scalar(arr[0])
+							}
+						} else {
+							wsHeaders[name] = scalar(v)
+						}
+					}
+				}
+				if _, hasHost := wsHeaders["Host"]; !hasHost {
+					if host, ok := transport["host"].(string); ok && host != "" {
+						wsHeaders["Host"] = host
+					} else if isTls {
+						if sni, ok := tls["server_name"].(string); ok && sni != "" {
+							wsHeaders["Host"] = sni
+						}
+					}
+				}
+				if len(wsHeaders) > 0 {
+					wsOpts["headers"] = wsHeaders
 				}
 				if ed, ok := transport["early_data_header_name"].(string); ok {
 					wsOpts["early-data-header-name"] = ed
+				}
+				// Without max-early-data the client ignores the header name.
+				if maxED, ok := transport["max_early_data"].(float64); ok && maxED > 0 {
+					wsOpts["max-early-data"] = int(maxED)
 				}
 				if tt == "httpupgrade" {
 					wsOpts["v2ray-http-upgrade"] = true
 				}
 				proxy["ws-opts"] = wsOpts
+			case "xhttp":
+				proxy["network"] = "xhttp"
+				proxy["xhttp-opts"] = xhttpOptsFromTransport(transport)
 			case "grpc":
 				proxy["network"] = "grpc"
 				grpcOpts := make(map[string]interface{})
@@ -357,19 +504,309 @@ func (s *ClashService) ConvertToClashMeta(outbounds *[]map[string]interface{}) (
 		proxyTags = append(proxyTags, obMap["tag"].(string))
 	}
 
-	var proxyGroups []map[string]interface{}
-	err := yaml.Unmarshal([]byte(ProxyGroups), &proxyGroups)
+	// Merge proxies and proxy groups if exist
+	var output map[string]interface{}
+	err := yaml.Unmarshal([]byte(basicConfig), &output)
 	if err != nil {
 		logger.Error(err.Error())
 	}
 
-	proxyGroups[1]["proxies"] = proxyTags
-	proxyGroups[0]["proxies"] = append([]string{proxyGroups[1]["name"].(string)}, proxyTags...)
-
-	output := map[string]interface{}{
-		"proxies":      proxies,
-		"proxy-groups": proxyGroups,
+	if p, ok := output["proxies"].([]interface{}); ok {
+		output["proxies"] = append(p, proxies...)
+	} else {
+		output["proxies"] = proxies
 	}
 
-	return yaml.Marshal(output)
+	noDefGrp, _ := s.SettingService.GetSubClashNoDefGrp()
+	sprtAll, _ := s.SettingService.GetSubClashSprtAll()
+	if err := buildProxyGroups(output, proxyTags, noDefGrp, sprtAll); err != nil {
+		return "", err
+	}
+
+	result, err := yaml.Marshal(output)
+	if err != nil {
+		return "", err
+	}
+	return string(result), nil
+}
+
+func buildProxyGroups(output map[string]interface{}, proxyTags []string, noDefGrp bool, sprtAll bool) error {
+	customGroups := proxyGroupList(output["proxy-groups"])
+	proxyGroups := mergeProxyGroups(nil, customGroups)
+
+	if !noDefGrp {
+		var defaultGroups []map[string]interface{}
+		if err := yaml.Unmarshal([]byte(ProxyGroups), &defaultGroups); err != nil {
+			return err
+		}
+		defaultGroups[1]["proxies"] = proxyTags
+		defaultGroups[0]["proxies"] = append([]string{defaultGroups[1]["name"].(string)}, proxyTags...)
+		// Don't inject a duplicate "Auto" if the user already defines one.
+		if hasGroupNamed(customGroups, "Auto") {
+			defaultGroups = defaultGroups[:1]
+			defaultGroups[0]["proxies"] = proxyTags
+		}
+		proxyGroups = mergeProxyGroups(defaultGroups, customGroups)
+	}
+
+	known := clashKnownNames(output["proxies"], proxyGroups)
+	if len(proxyGroups) > 0 || !noDefGrp {
+		resolveProxyGroupTags(proxyGroups, proxyTags, sprtAll, known)
+		output["proxy-groups"] = proxyGroups
+	}
+	dropRulesWithUnknownTarget(output, known)
+	return nil
+}
+
+// clashBuiltinTargets are the names Mihomo defines itself, so a group or a
+// rule may point at them whatever proxies the client has.
+var clashBuiltinTargets = map[string]bool{
+	"DIRECT": true, "REJECT": true, "REJECT-DROP": true, "PASS": true, "COMPATIBLE": true, "GLOBAL": true,
+}
+
+// clashKnownNames collects every name a group member or a rule target can
+// resolve to in this client's profile: its proxies (the template's own and the
+// ones built for the client), its proxy groups and Mihomo's built-in targets.
+// One template serves every client, and a client with access to fewer inbounds
+// lacks some of the proxies it names; Mihomo rejects the whole profile over a
+// single unknown name.
+func clashKnownNames(proxies interface{}, groups []map[string]interface{}) map[string]bool {
+	known := make(map[string]bool)
+	if list, ok := proxies.([]interface{}); ok {
+		for _, item := range list {
+			if proxy, ok := item.(map[string]interface{}); ok {
+				if name, ok := proxy["name"].(string); ok {
+					known[name] = true
+				}
+			}
+		}
+	}
+	for _, group := range groups {
+		if name, ok := group["name"].(string); ok {
+			known[name] = true
+		}
+	}
+	return known
+}
+
+func isKnownClashName(name string, known map[string]bool) bool {
+	return known[name] || clashBuiltinTargets[strings.ToUpper(name)]
+}
+
+// hasProxySource reports whether a group draws proxies from somewhere other
+// than its proxies list, which lets Mihomo accept it with that list empty.
+func hasProxySource(group map[string]interface{}) bool {
+	if use, ok := group["use"].([]interface{}); ok && len(use) > 0 {
+		return true
+	}
+	for _, key := range []string{"include-all", "include-all-proxies", "include-all-providers"} {
+		if asBool(group[key]) {
+			return true
+		}
+	}
+	return false
+}
+
+// dropRulesWithUnknownTarget removes the rules that send traffic to a name this
+// client's profile does not define, so that traffic falls through to the rules
+// after them. A MATCH rule is left alone: without it everything unmatched would
+// go out directly, and a profile that fails to load says more than one that
+// quietly stops proxying.
+func dropRulesWithUnknownTarget(output map[string]interface{}, known map[string]bool) {
+	if rules, ok := output["rules"].([]interface{}); ok {
+		output["rules"] = rulesWithKnownTarget(rules, known)
+	}
+	if subRules, ok := output["sub-rules"].(map[string]interface{}); ok {
+		for name, list := range subRules {
+			if rules, ok := list.([]interface{}); ok {
+				subRules[name] = rulesWithKnownTarget(rules, known)
+			}
+		}
+	}
+}
+
+func rulesWithKnownTarget(rules []interface{}, known map[string]bool) []interface{} {
+	kept := make([]interface{}, 0, len(rules))
+	for _, item := range rules {
+		if rule, ok := item.(string); ok {
+			if target := clashRuleTarget(rule); target != "" && !isKnownClashName(target, known) {
+				continue
+			}
+		}
+		kept = append(kept, item)
+	}
+	return kept
+}
+
+// clashRuleTarget returns the proxy or group a rule sends traffic to, or "" for
+// a rule whose target is not a proxy name (MATCH, SUB-RULE) or that cannot be
+// read. The target is the last field, ahead of the no-resolve and src options;
+// logical rules nest commas only before it.
+func clashRuleTarget(rule string) string {
+	fields := strings.Split(rule, ",")
+	ruleType := strings.ToUpper(strings.TrimSpace(fields[0]))
+	if len(fields) < 3 || ruleType == "MATCH" || ruleType == "SUB-RULE" {
+		return ""
+	}
+	for i := len(fields) - 1; i >= 2; i-- {
+		field := strings.TrimSpace(fields[i])
+		if strings.EqualFold(field, "no-resolve") || strings.EqualFold(field, "src") {
+			continue
+		}
+		return field
+	}
+	return ""
+}
+
+func proxyGroupList(pg interface{}) []map[string]interface{} {
+	switch list := pg.(type) {
+	case []map[string]interface{}:
+		return list
+	case []interface{}:
+		groups := make([]map[string]interface{}, 0, len(list))
+		for _, item := range list {
+			if group, ok := item.(map[string]interface{}); ok {
+				groups = append(groups, group)
+			}
+		}
+		return groups
+	}
+	return nil
+}
+
+func mergeProxyGroups(base, extra []map[string]interface{}) []map[string]interface{} {
+	groups := make([]map[string]interface{}, 0, len(base)+len(extra))
+	index := make(map[string]int)
+
+	for _, group := range append(base, extra...) {
+		if gname, ok := group["name"].(string); ok {
+			if i, exists := index[gname]; exists {
+				mergeProxyGroup(groups[i], group)
+				continue
+			}
+			index[gname] = len(groups)
+		}
+		groups = append(groups, group)
+	}
+	return groups
+}
+
+func mergeProxyGroup(dst, src map[string]interface{}) {
+	for key, value := range src {
+		switch key {
+		case "name":
+			continue
+		case "proxies":
+			dst["proxies"] = appendProxyNames(proxyNames(dst["proxies"]), proxyNames(value))
+		default:
+			if _, exists := dst[key]; !exists {
+				dst[key] = value
+			}
+		}
+	}
+}
+
+// resolveProxyGroupTags fills each group's proxies list for this client. Names
+// the client's profile does not define are dropped, and a group left with
+// nothing to choose from gets the client's own proxies, so the rules pointing
+// at it still proxy the traffic -- through the servers this client may use.
+func resolveProxyGroupTags(groups []map[string]interface{}, proxyTags []string, sprtAll bool, known map[string]bool) {
+	for _, group := range groups {
+		proxies := proxyNames(group["proxies"])
+		if sprtAll {
+			proxies = expandAllProxyTag(proxies, proxyTags)
+		}
+		if filter, _ := group["filter"].(string); filter != "" {
+			proxies = appendProxyNames(proxies, filteredProxyTags(proxyTags, filter))
+		}
+		kept := proxies[:0]
+		for _, name := range proxies {
+			// With "Support 'all'" off, a literal "all" is the client's to read.
+			if isKnownClashName(name, known) || (!sprtAll && strings.EqualFold(name, "all")) {
+				kept = append(kept, name)
+			}
+		}
+		proxies = kept
+		if len(proxies) == 0 && !hasProxySource(group) {
+			proxies = append([]string(nil), proxyTags...)
+			if len(proxies) == 0 {
+				proxies = []string{"DIRECT"}
+			}
+		}
+		if len(proxies) > 0 {
+			group["proxies"] = proxies
+		} else {
+			delete(group, "proxies")
+		}
+	}
+}
+
+func expandAllProxyTag(proxies []string, proxyTags []string) []string {
+	// Gather every name first and deduplicate at the end: appendProxyNames
+	// builds a fresh map and slice per call, so one call per name is quadratic.
+	names := make([]string, 0, len(proxies)+len(proxyTags))
+	expanded := false
+	for _, proxy := range proxies {
+		if !strings.EqualFold(proxy, "all") {
+			names = append(names, proxy)
+		} else if !expanded {
+			// Only the first "all" counts; another one adds no new tag.
+			names = append(names, proxyTags...)
+			expanded = true
+		}
+	}
+	return appendProxyNames(nil, names)
+}
+
+func filteredProxyTags(proxyTags []string, filter string) []string {
+	re, err := regexp.Compile(filter)
+	if err != nil {
+		logger.Warning("sub: invalid Clash proxy-group filter:", err)
+		return nil
+	}
+	var result []string
+	for _, tag := range proxyTags {
+		if re.MatchString(tag) {
+			result = append(result, tag)
+		}
+	}
+	return result
+}
+
+func proxyNames(value interface{}) []string {
+	switch list := value.(type) {
+	case []string:
+		return append([]string(nil), list...)
+	case []interface{}:
+		proxies := make([]string, 0, len(list))
+		for _, item := range list {
+			if name, ok := item.(string); ok {
+				proxies = append(proxies, name)
+			}
+		}
+		return proxies
+	}
+	return nil
+}
+
+func appendProxyNames(proxies []string, names []string) []string {
+	seen := make(map[string]bool, len(proxies)+len(names))
+	result := make([]string, 0, len(proxies)+len(names))
+	for _, name := range append(proxies, names...) {
+		if name == "" || seen[name] {
+			continue
+		}
+		seen[name] = true
+		result = append(result, name)
+	}
+	return result
+}
+
+func hasGroupNamed(groups []map[string]interface{}, name string) bool {
+	for _, group := range groups {
+		if gname, ok := group["name"].(string); ok && gname == name {
+			return true
+		}
+	}
+	return false
 }

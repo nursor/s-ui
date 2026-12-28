@@ -6,14 +6,14 @@ import (
 
 type Service struct {
 	Id   uint   `json:"id" form:"id" gorm:"primaryKey;autoIncrement"`
-	Type string `json:"type" form:"type" gorm:"column:s_type"`
+	Type string `json:"type" form:"type"`
 	Tag  string `json:"tag" form:"tag" gorm:"unique"`
 
 	// Foreign key to tls table
-	TlsId *uint `json:"tls_id" form:"tls_id"`
-	Tls   *Tls  `json:"tls" form:"tls" gorm:"foreignKey:TlsId;references:Id;constraint:OnDelete:SET NULL;OnUpdate:CASCADE"`
+	TlsId uint `json:"tls_id" form:"tls_id"`
+	Tls   *Tls `json:"tls" form:"tls" gorm:"foreignKey:TlsId;references:Id"`
 
-	Options json.RawMessage `json:"-" form:"-" gorm:"type:json"`
+	Options json.RawMessage `json:"-" form:"-"`
 }
 
 func (i *Service) UnmarshalJSON(data []byte) error {
@@ -34,9 +34,8 @@ func (i *Service) UnmarshalJSON(data []byte) error {
 	delete(raw, "tag")
 
 	// TlsId
-	if val, exists := raw["tls_id"].(float64); exists && val > 0 {
-		tlsId := uint(val)
-		i.TlsId = &tlsId
+	if val, exists := raw["tls_id"].(float64); exists {
+		i.TlsId = uint(val)
 	}
 	delete(raw, "tls_id")
 	delete(raw, "tls")

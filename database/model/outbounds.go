@@ -4,9 +4,9 @@ import "encoding/json"
 
 type Outbound struct {
 	Id      uint            `json:"id" form:"id" gorm:"primaryKey;autoIncrement"`
-	Type    string          `json:"type" form:"type" gorm:"column:s_type"`
+	Type    string          `json:"type" form:"type"`
 	Tag     string          `json:"tag" form:"tag" gorm:"unique"`
-	Options json.RawMessage `json:"-" form:"-" gorm:"type:json"`
+	Options json.RawMessage `json:"-" form:"-"`
 }
 
 func (o *Outbound) UnmarshalJSON(data []byte) error {
@@ -23,7 +23,7 @@ func (o *Outbound) UnmarshalJSON(data []byte) error {
 	delete(raw, "id")
 	o.Type, _ = raw["type"].(string)
 	delete(raw, "type")
-	o.Tag = raw["tag"].(string)
+	o.Tag, _ = raw["tag"].(string)
 	delete(raw, "tag")
 
 	// Remaining fields
@@ -46,6 +46,15 @@ func (o Outbound) MarshalJSON() ([]byte, error) {
 
 		for k, v := range restFields {
 			combined[k] = v
+		}
+	}
+
+	if tlsRaw, ok := combined["tls"].(json.RawMessage); ok {
+		var tlsObj map[string]interface{}
+		if json.Unmarshal(tlsRaw, &tlsObj) == nil {
+			if enabled, _ := tlsObj["enabled"].(bool); !enabled {
+				delete(combined, "tls")
+			}
 		}
 	}
 

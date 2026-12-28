@@ -8,6 +8,7 @@ import (
 	"github.com/alireza0/s-ui/database/model"
 	"github.com/alireza0/s-ui/util/common"
 
+	"github.com/sagernet/sing-box/constant"
 	"gorm.io/gorm"
 )
 
@@ -51,10 +52,6 @@ func (s *ServicesService) GetAllConfig(db *gorm.DB) ([]json.RawMessage, error) {
 		return nil, err
 	}
 	for _, srv := range services {
-		// 跳过 FRP 类型的 service（FRP 通过独立的进程管理器管理，不是 sing-box 的 service）
-		if srv.Type == "frp" {
-			continue
-		}
 		srvJson, err := srv.MarshalJSON()
 		if err != nil {
 			return nil, err
@@ -75,10 +72,33 @@ func (s *ServicesService) Save(tx *gorm.DB, act string, data json.RawMessage) er
 			return err
 		}
 
-		if srv.TlsId != nil && *srv.TlsId > 0 {
-			err = tx.Model(model.Tls{}).Where("id = ?", *srv.TlsId).Find(&srv.Tls).Error
+		if srv.Type == "api" {
+			err = ensureAPISecret(&srv)
 			if err != nil {
 				return err
+			}
+		}
+
+		if srv.TlsId > 0 {
+			// First and not Find: for a deleted pair Find returns no error and an
+			// empty pair, and the service would be saved and started without TLS
+			err = tx.Model(model.Tls{}).Where("id = ?", srv.TlsId).First(&srv.Tls).Error
+			if err != nil {
+				return common.NewErrorf("tls %d: %v", srv.TlsId, err)
+			}
+		}
+
+		var oldTag string
+		if act == "edit" {
+			// An edit needs its row, core running or not: tx.Save would insert a deleted service again
+			err = tx.Model(model.Service{}).Select("tag").Where("id = ?", srv.Id).First(&oldTag).Error
+			if err != nil {
+				return err
+			}
+			if oldTag != srv.Tag || srv.Type != constant.TypeResolved {
+				if err = checkServiceReferences(tx, oldTag); err != nil {
+					return err
+				}
 			}
 		}
 
@@ -88,11 +108,6 @@ func (s *ServicesService) Save(tx *gorm.DB, act string, data json.RawMessage) er
 				return err
 			}
 			if act == "edit" {
-				var oldTag string
-				err = tx.Model(model.Service{}).Select("tag").Where("id = ?", srv.Id).Find(&oldTag).Error
-				if err != nil {
-					return err
-				}
 				err = corePtr.RemoveService(oldTag)
 				if err != nil && err != os.ErrInvalid {
 					return err
@@ -114,6 +129,9 @@ func (s *ServicesService) Save(tx *gorm.DB, act string, data json.RawMessage) er
 		if err != nil {
 			return err
 		}
+		if err = checkServiceReferences(tx, tag); err != nil {
+			return err
+		}
 		if corePtr.IsRunning() {
 			err = corePtr.RemoveService(tag)
 			if err != nil && err != os.ErrInvalid {
@@ -128,6 +146,24 @@ func (s *ServicesService) Save(tx *gorm.DB, act string, data json.RawMessage) er
 		return common.NewErrorf("unknown action: %s", act)
 	}
 	return nil
+}
+
+// An api service whose secret is empty is served by sing-box without any
+// authentication, and the connections it lists carry each client's name, which
+// is that client's subscription id. So a service saved without a secret is
+// given a random one here; it is returned to the panel with the other options.
+func ensureAPISecret(srv *model.Service) error {
+	var options map[string]interface{}
+	err := json.Unmarshal(srv.Options, &options)
+	if err != nil {
+		return err
+	}
+	if secret, _ := options["secret"].(string); secret != "" {
+		return nil
+	}
+	options["secret"] = common.Random(32)
+	srv.Options, err = json.MarshalIndent(options, "", "  ")
+	return err
 }
 
 func (s *ServicesService) RestartServices(tx *gorm.DB, ids []uint) error {

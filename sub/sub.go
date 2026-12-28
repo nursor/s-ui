@@ -7,14 +7,19 @@ import (
 	"net"
 	"net/http"
 	"strconv"
+	"strings"
+	"time"
 
 	"github.com/alireza0/s-ui/config"
 	"github.com/alireza0/s-ui/logger"
 	"github.com/alireza0/s-ui/middleware"
 	"github.com/alireza0/s-ui/network"
 	"github.com/alireza0/s-ui/service"
+	"github.com/alireza0/s-ui/util/common"
 
+	"github.com/gin-contrib/gzip"
 	"github.com/gin-gonic/gin"
+	"golang.org/x/net/http/httpguts"
 )
 
 type Server struct {
@@ -34,7 +39,7 @@ func NewServer() *Server {
 	}
 }
 
-func (s *Server) initRouter() (*gin.Engine, error) {
+func (s *Server) initRouter() (http.Handler, error) {
 	if config.IsDebug() {
 		gin.SetMode(gin.DebugMode)
 	} else {
@@ -44,6 +49,12 @@ func (s *Server) initRouter() (*gin.Engine, error) {
 	}
 
 	engine := gin.Default()
+	engine.Use(middleware.BufferResponse, gzip.Gzip(gzip.DefaultCompression))
+
+	customHeadersStr, err := s.SettingService.GetSubCustomHeaders()
+	if err != nil {
+		return nil, err
+	}
 
 	subPath, err := s.SettingService.GetSubPath()
 	if err != nil {
@@ -55,14 +66,42 @@ func (s *Server) initRouter() (*gin.Engine, error) {
 		return nil, err
 	}
 
+	g := engine.Group(subPath)
+	NewSubHandler(g, parseCustomHeaders(customHeadersStr)...)
+
 	if subDomain != "" {
-		engine.Use(middleware.DomainValidator(subDomain))
+		// Wrapped around the engine rather than added with engine.Use:
+		// gin answers some requests without running any middleware.
+		return middleware.DomainValidator(subDomain, engine), nil
 	}
 
-	g := engine.Group(subPath)
-	NewSubHandler(g)
-
 	return engine, nil
+}
+
+type customHeader struct {
+	key   string
+	value string
+}
+
+func parseCustomHeaders(raw string) []customHeader {
+	var headers []customHeader
+	for _, line := range strings.Split(raw, "\n") {
+		line = strings.TrimSpace(line)
+		if line == "" || strings.HasPrefix(line, "#") || strings.HasPrefix(line, "//") {
+			continue
+		}
+		key, value, ok := strings.Cut(line, ":")
+		if !ok {
+			continue
+		}
+		key = strings.TrimSpace(key)
+		value = strings.TrimSpace(value)
+		if value == "" || !httpguts.ValidHeaderFieldName(key) || !httpguts.ValidHeaderFieldValue(value) {
+			continue
+		}
+		headers = append(headers, customHeader{key: key, value: value})
+	}
+	return headers
 }
 
 func (s *Server) Start() (err error) {
@@ -101,28 +140,43 @@ func (s *Server) Start() (err error) {
 		return err
 	}
 
-	if certFile != "" || keyFile != "" {
-		cert, err := tls.LoadX509KeyPair(certFile, keyFile)
+	// Both or neither, same as the panel: an OR here started TLS with half a
+	// configuration and failed with an error that named neither setting.
+	switch {
+	case certFile != "" && keyFile != "":
+		subDomain, err := s.SettingService.GetSubDomain()
 		if err != nil {
 			listener.Close()
 			return err
 		}
-		c := &tls.Config{
-			Certificates: []tls.Certificate{cert},
+		c, err := network.NewTLSConfig(certFile, keyFile, subDomain)
+		if err != nil {
+			listener.Close()
+			return err
 		}
 		listener = network.NewAutoHttpsListener(listener)
 		listener = tls.NewListener(listener, c)
-	}
-
-	if certFile != "" || keyFile != "" {
 		logger.Info("Sub server run https on", listener.Addr())
-	} else {
+	case certFile != "" || keyFile != "":
+		listener.Close()
+		missing, set := "subKeyFile", "subCertFile"
+		if certFile == "" {
+			missing, set = "subCertFile", "subKeyFile"
+		}
+		return common.NewError("TLS needs both a certificate and a key: ", set,
+			" is set but ", missing, " is empty. Set both to serve HTTPS, or clear both to serve HTTP.")
+	default:
 		logger.Info("Sub server run http on", listener.Addr())
 	}
 	s.listener = listener
 
 	s.httpServer = &http.Server{
 		Handler: engine,
+		// This port faces every client of the panel, not just the operator.
+		ReadHeaderTimeout: 20 * time.Second,
+		ReadTimeout:       30 * time.Second,
+		WriteTimeout:      60 * time.Second,
+		IdleTimeout:       2 * time.Minute,
 	}
 
 	go func() {
@@ -133,20 +187,31 @@ func (s *Server) Start() (err error) {
 }
 
 func (s *Server) Stop() error {
-	s.cancel()
 	var err error
 	if s.httpServer != nil {
-		err = s.httpServer.Shutdown(s.ctx)
+		shutdownCtx, cancelShutdown := context.WithTimeout(context.Background(), 30*time.Second)
+		err = s.httpServer.Shutdown(shutdownCtx)
+		cancelShutdown()
 		if err != nil {
+			// Shutdown only stops waiting at its deadline; connections with a
+			// request in progress stay open. Close them here, or such a request
+			// keeps running in the old handlers after an in-process restart,
+			// with the settings this server was started with.
+			_ = s.httpServer.Close()
+			s.cancel()
+			if s.listener != nil {
+				_ = s.listener.Close()
+			}
 			return err
 		}
-	}
-	if s.listener != nil {
+	} else if s.listener != nil {
 		err = s.listener.Close()
 		if err != nil {
+			s.cancel()
 			return err
 		}
 	}
+	s.cancel()
 	return nil
 }
 
