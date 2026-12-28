@@ -98,3 +98,11 @@ func GetFrpLogDir() string {
 	}
 	return dir
 }
+
+// GetFrpMirror returns an optional mirror prefix used to accelerate FRP binary
+// downloads from GitHub (useful in regions with poor GitHub connectivity).
+// When set (e.g. "https://ghfast.top"), release assets are fetched through
+// "<mirror>/<github-url>". When empty, downloads go direct to GitHub.
+func GetFrpMirror() string {
+	return os.Getenv("SUI_FRP_MIRROR")
+}

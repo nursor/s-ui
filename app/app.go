@@ -93,6 +93,12 @@ func (a *APP) Start() error {
 		logger.Error(err)
 	}
 
+	// 恢复重启前处于运行状态的 FRP 服务器（开机自启）。
+	// 恢复过程可能涉及二进制下载，故异步执行，不阻塞应用启动。
+	if a.frpService != nil {
+		go a.frpService.RestoreRunningServers()
+	}
+
 	return nil
 }
 

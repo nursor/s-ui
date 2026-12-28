@@ -1,6 +1,8 @@
 package frp
 
 import (
+	"crypto/sha256"
+	"encoding/hex"
 	"fmt"
 	"io"
 	"net/http"
@@ -9,7 +11,9 @@ import (
 	"path/filepath"
 	"runtime"
 	"strings"
+	"sync"
 
+	"github.com/alireza0/s-ui/config"
 	"github.com/alireza0/s-ui/logger"
 )
 
@@ -19,6 +23,11 @@ const (
 	// DefaultVersion 默认FRP版本
 	DefaultVersion = "v0.67.0"
 )
+
+// installMu 保证并发的 FRP 安装（下载+解压）串行执行。多个 server 同时启动时，
+// 由于最终二进制文件名固定为 frps/frpc（见 GetBinaryPath），并发写同一目标文件
+// 会导致文件损坏，故此处加全局锁。
+var installMu sync.Mutex
 
 // Downloader FRP下载器
 type Downloader struct {
@@ -40,70 +49,146 @@ func NewDownloader(version string) *Downloader {
 	}
 }
 
-// Download 下载FRP二进制文件
+// Download 下载并安装FRP二进制文件
 func (d *Downloader) Download(frpType string) error {
-	// 构造下载URL
-	tarball := d.getTarballName(frpType)
-	url := fmt.Sprintf("%s/%s/%s", FRPGitHubURL, d.version, tarball)
+	// 串行化安装，防止并发下载写同一个目标二进制文件
+	installMu.Lock()
+	defer installMu.Unlock()
 
-	logger.Infof("Downloading FRP %s from: %s", frpType, url)
+	tarball := d.getTarballName()
 
-	// 下载文件
+	// 下载压缩包到临时文件
+	tempPath := filepath.Join(os.TempDir(), tarball)
+	if err := d.downloadAsset(tarball, tempPath); err != nil {
+		return fmt.Errorf("failed to download FRP: %v", err)
+	}
+
+	// 校验 SHA256（若能获取到 checksums.txt 则强制校验，否则告警并放行）
+	if expected, ok := d.fetchExpectedChecksum(tarball); ok {
+		if err := verifySHA256(tempPath, expected); err != nil {
+			os.Remove(tempPath)
+			return fmt.Errorf("checksum verification failed: %v", err)
+		}
+		logger.Info("FRP checksum verified")
+	} else {
+		logger.Warning("FRP checksums.txt unavailable, skipping verification")
+	}
+
+	// 解压
+	logger.Info("Extracting...")
+	if err := d.extract(tempPath, frpType); err != nil {
+		os.Remove(tempPath)
+		return fmt.Errorf("failed to extract: %v", err)
+	}
+
+	os.Remove(tempPath)
+	logger.Infof("FRP %s installed successfully", frpType)
+	return nil
+}
+
+// candidateURLs 返回某个 release 资源的候选下载地址列表。
+// 优先使用 SUI_FRP_MIRROR 镜像（若配置），再回退到 GitHub 直连。
+func (d *Downloader) candidateURLs(asset string) []string {
+	direct := fmt.Sprintf("%s/%s/%s", FRPGitHubURL, d.version, asset)
+	var urls []string
+	if m := config.GetFrpMirror(); m != "" {
+		m = strings.TrimRight(m, "/")
+		urls = append(urls, m+"/"+direct)
+	}
+	urls = append(urls, direct)
+	return urls
+}
+
+// downloadAsset 按候选地址顺序下载资源，直到成功
+func (d *Downloader) downloadAsset(asset, dest string) error {
+	var lastErr error
+	for _, u := range d.candidateURLs(asset) {
+		logger.Infof("Downloading FRP from: %s", u)
+		if err := httpDownload(u, dest); err != nil {
+			logger.Warningf("download failed (%s): %v", u, err)
+			lastErr = err
+			continue
+		}
+		return nil
+	}
+	return fmt.Errorf("all download sources failed, last error: %v", lastErr)
+}
+
+// httpDownload 下载单个 URL 到目标文件
+func httpDownload(url, dest string) error {
 	resp, err := http.Get(url)
 	if err != nil {
-		return fmt.Errorf("failed to download FRP: %v", err)
+		return err
 	}
 	defer resp.Body.Close()
 
 	if resp.StatusCode != http.StatusOK {
-		return fmt.Errorf("download failed with status code: %d", resp.StatusCode)
+		return fmt.Errorf("status code: %d", resp.StatusCode)
 	}
 
-	// 创建临时文件
-	tempPath := filepath.Join(os.TempDir(), tarball)
-	outFile, err := os.Create(tempPath)
+	out, err := os.Create(dest)
 	if err != nil {
-		return fmt.Errorf("failed to create temp file: %v", err)
+		return err
 	}
-	defer outFile.Close()
+	defer out.Close()
 
-	// 写入下载内容
-	logger.Info("Downloading to:", tempPath)
-	_, err = io.Copy(outFile, resp.Body)
+	_, err = io.Copy(out, resp.Body)
+	return err
+}
+
+// fetchExpectedChecksum 从 release 的 checksums.txt 中查找指定资源的预期 SHA256。
+func (d *Downloader) fetchExpectedChecksum(tarball string) (string, bool) {
+	asset := fmt.Sprintf("frp_%s_checksums.txt", strings.TrimPrefix(d.version, "v"))
+	for _, u := range d.candidateURLs(asset) {
+		resp, err := http.Get(u)
+		if err != nil {
+			continue
+		}
+		if resp.StatusCode != http.StatusOK {
+			resp.Body.Close()
+			continue
+		}
+		body, _ := io.ReadAll(resp.Body)
+		resp.Body.Close()
+
+		for _, line := range strings.Split(string(body), "\n") {
+			fields := strings.Fields(line)
+			// frp checksums.txt 格式: "<sha256>  frp_<ver>_<os>_<arch>.tar.gz"
+			if len(fields) == 2 && strings.HasSuffix(fields[1], tarball) {
+				return fields[0], true
+			}
+		}
+		// 文件已获取但没有匹配行
+		return "", false
+	}
+	return "", false
+}
+
+// verifySHA256 计算文件 SHA256 并与期望值比较
+func verifySHA256(path, expected string) error {
+	f, err := os.Open(path)
 	if err != nil {
-		return fmt.Errorf("failed to write file: %v", err)
+		return err
 	}
+	defer f.Close()
 
-	// 解压文件
-	logger.Info("Extracting...")
-	if err := d.extract(tempPath, frpType); err != nil {
-		return fmt.Errorf("failed to extract: %v", err)
+	h := sha256.New()
+	if _, err := io.Copy(h, f); err != nil {
+		return err
 	}
-
-	// 清理临时文件
-	os.Remove(tempPath)
-
-	logger.Infof("FRP %s downloaded successfully", frpType)
+	actual := hex.EncodeToString(h.Sum(nil))
+	if actual != strings.TrimSpace(expected) {
+		return fmt.Errorf("expected %s, got %s", expected, actual)
+	}
 	return nil
 }
 
 // getTarballName 获取压缩包文件名
-func (d *Downloader) getTarballName(frpType string) string {
-	// 规范化架构名称
-	arch := d.arch
-	if arch == "amd64" {
-		arch = "amd64"
-	} else if arch == "arm64" {
-		arch = "arm64"
-	} else if arch == "386" {
-		arch = "386"
-	} else if arch == "arm" {
-		arch = "arm"
-	}
-
-	// 移除版本号中的 'v' 前缀
+func (d *Downloader) getTarballName() string {
+	// runtime.GOARCH 已经是小写并与 frp release 命名一致
+	// (amd64 / arm64 / arm / 386 / mips ...)
 	versionNoV := strings.TrimPrefix(d.version, "v")
-	return fmt.Sprintf("frp_%s_%s_%s.tar.gz", versionNoV, d.osType, arch)
+	return fmt.Sprintf("frp_%s_%s_%s.tar.gz", versionNoV, d.osType, d.arch)
 }
 
 // extract 解压tar.gz文件
@@ -134,7 +219,7 @@ func (d *Downloader) extract(tarPath, frpType string) error {
 	}
 
 	// 构造解压后的目录名 (frp_version_os_arch)
-	tarballName := d.getTarballName(frpType)
+	tarballName := d.getTarballName()
 	folderName := strings.TrimSuffix(tarballName, ".tar.gz")
 
 	// 源文件路径: extractDir/frp_0.xx.x_linux_amd64/frps

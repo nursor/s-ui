@@ -193,11 +193,46 @@ func (s *FrpService) RestartServer(id uint) error {
 	// 先停止
 	s.manager.Stop(id)
 
-	// 等待一小段时间
-	// 这里不能用time.Sleep因为要避免import cycle
+	// 等待端口/资源释放，避免立即重启时端口仍被占用
+	time.Sleep(500 * time.Millisecond)
 
 	// 再启动
 	return s.StartServer(id)
+}
+
+// RestoreRunningServers 在应用启动时恢复之前处于运行状态且已启用的 FRP 服务器。
+// 由于 FrpManager 为内存态，进程重启后所有 frps 子进程都会丢失。本方法：
+//  1. 将所有因重启而失效的陈旧状态重置为 "stopped"，保证 DB 与实际一致；
+//  2. 对重启前处于 running 且 enable=true 的服务器异步重新拉起（开机自启）。
+//
+// 下载（若二进制缺失）可能耗时，故恢复在调用方以 goroutine 执行。
+func (s *FrpService) RestoreRunningServers() {
+	db := database.GetDB()
+	var servers []model.FrpServer
+	if err := db.Model(model.FrpServer{}).Find(&servers).Error; err != nil {
+		logger.Warning("RestoreRunningServers: failed to load servers:", err)
+		return
+	}
+
+	for i := range servers {
+		srv := servers[i]
+		wasRunning := srv.Status == "running"
+
+		// 重置陈旧状态：当前没有任何 frps 在运行（manager 刚初始化）
+		if srv.Status != "stopped" {
+			db.Model(model.FrpServer{}).Where("id = ?", srv.Id).Update("status", "stopped")
+		}
+
+		// 仅恢复重启前运行中且已启用的服务器
+		if srv.Enable && wasRunning {
+			logger.Info("Restoring FRP server:", srv.Name)
+			go func(id uint) {
+				if err := s.StartServer(id); err != nil {
+					logger.Warningf("Restore FRP server %d failed: %v", id, err)
+				}
+			}(srv.Id)
+		}
+	}
 }
 
 // GetServerStatus 获取服务器状态

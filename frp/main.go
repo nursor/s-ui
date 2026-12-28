@@ -83,6 +83,15 @@ func (m *FrpManager) Start(server *model.FrpServer) error {
 	// 创建命令
 	args := []string{"-c", configPath}
 	cmd := exec.CommandContext(m.ctx, binaryPath, args...)
+	// 优雅关闭：上下文取消（如应用 Shutdown）时先发 SIGTERM，
+	// 等待 5 秒后仍未退出再强制 kill，避免直接 SIGKILL 导致 frps 无法善后。
+	cmd.Cancel = func() error {
+		if cmd.Process != nil {
+			return cmd.Process.Signal(syscall.SIGTERM)
+		}
+		return nil
+	}
+	cmd.WaitDelay = 5 * time.Second
 
 	// 设置输出
 	cmd.Stdout = logFile
@@ -96,6 +105,9 @@ func (m *FrpManager) Start(server *model.FrpServer) error {
 		logFile.Close()
 		return fmt.Errorf("failed to start FRP: %v", err)
 	}
+	// 子进程启动时已通过 dup 拿到日志文件描述符，父进程可立即关闭自身句柄，
+	// 避免多次 start/stop 周期造成文件描述符泄漏。
+	logFile.Close()
 
 	// 创建实例
 	instance := &FrpInstance{
@@ -129,37 +141,24 @@ func (m *FrpManager) Stop(serverId uint) error {
 		m.mu.Unlock()
 		return fmt.Errorf("FRP server %d not found", serverId)
 	}
-
 	if !instance.isRunning {
 		m.mu.Unlock()
 		return nil
 	}
-	m.mu.Unlock() // 解锁以防止 Stop 阻塞其他操作，但要注意并发问题
 
-	// 更好的做法是：先标记为停止，然后由外部逻辑处理，或者持有锁直到进程真正发送信号
-	// 鉴于 Stop 可能耗时（KillWait），我们可以先从 map 中移除或标记，但这里简单起见，我们持有锁进行状态修改，释放锁进行等待
-	// 为了安全，我们重新加锁去获取 instance 和状态
-
-	m.mu.Lock()
-	instance, exists = m.servers[serverId] // 再次检查
-	if !exists || !instance.isRunning {
-		m.mu.Unlock()
-		return nil
-	}
-
+	// 立即从 map 中移除，使并发调用者（如 GetStatus/Start）立刻看到 stopped 状态，
+	// 后续的发信号与等待过程不再持有锁，避免阻塞其它操作。
+	cmd := instance.cmd
 	logger.Info("Stopping FRP", instance.server.Type, "server:", instance.server.Name)
+	delete(m.servers, serverId)
+	m.mu.Unlock()
 
 	// 发送SIGTERM信号
-	if instance.cmd.Process != nil {
-		if err := instance.cmd.Process.Signal(syscall.SIGTERM); err != nil {
+	if cmd.Process != nil {
+		if err := cmd.Process.Signal(syscall.SIGTERM); err != nil {
 			logger.Warning("Failed to send SIGTERM:", err)
 		}
 	}
-
-	// 这里有个问题，Wait 可能会阻塞，持有锁会导致死锁风险如果其他地方也在等锁
-	// 所以我们应该在这里拷贝必要信息，然后解锁去等待，最后再加锁清理 map
-	cmd := instance.cmd
-	m.mu.Unlock()
 
 	// 等待进程退出（最多5秒）
 	done := make(chan error, 1)
@@ -174,21 +173,14 @@ func (m *FrpManager) Stop(serverId uint) error {
 			logger.Warning("FRP server timeout, killing...")
 			cmd.Process.Kill()
 		}
+		<-done
 	case err := <-done:
 		if err != nil {
 			logger.Warning("FRP server exit error:", err)
 		}
 	}
 
-	m.mu.Lock()
-	// 再次检查实例是否还存在（可能已经被再次启动了？）
-	// 简单逻辑：只要 ID 匹配就清理
-	if currentInstance, ok := m.servers[serverId]; ok && currentInstance == instance {
-		currentInstance.isRunning = false
-		delete(m.servers, serverId)
-	}
-	m.mu.Unlock()
-
+	instance.isRunning = false
 	logger.Info("FRP server stopped:", instance.server.Name)
 	return nil
 }
