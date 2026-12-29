@@ -776,17 +776,29 @@ func (s *SettingService) GetSniProxyProtocol() (bool, error) {
 
 // SetSniSettings validates the four SNI settings together and then writes
 // them one by one: a port nginx cannot bind, or a target that cannot be
-// written into the config, is refused before anything is written. The four
-// writes are not in a transaction, so a failure part-way is reported with the
-// earlier keys already stored; the page rewrites all four on the next save.
+// written into the config, is refused before anything is written. The
+// panel's and the subscription server's ports are read from the settings,
+// and a read that fails refuses the save too: nginx -t tolerates a busy
+// port, so skipping the guard would have the master die at every start
+// instead of the operator getting this message. The four writes are not in
+// a transaction, so a failure part-way is reported with the earlier keys
+// already stored; the page rewrites all four on the next save.
 func (s *SettingService) SetSniSettings(enabled bool, listenPort int, defaultTarget string, proxyProtocol bool) error {
 	if listenPort < 1 || listenPort > 65535 {
 		return fmt.Errorf("sni listen port %d is not in 1-65535", listenPort)
 	}
-	if webPort, err := s.GetPort(); err == nil && listenPort == webPort {
+	webPort, err := s.GetPort()
+	if err != nil {
+		return fmt.Errorf("sni listen port: reading the panel port: %w", err)
+	}
+	if listenPort == webPort {
 		return fmt.Errorf("sni listen port %d is the panel's own port", listenPort)
 	}
-	if subPort, err := s.GetSubPort(); err == nil && listenPort == subPort {
+	subPort, err := s.GetSubPort()
+	if err != nil {
+		return fmt.Errorf("sni listen port: reading the subscription port: %w", err)
+	}
+	if listenPort == subPort {
 		return fmt.Errorf("sni listen port %d is the subscription server's port", listenPort)
 	}
 	if defaultTarget = strings.TrimSpace(defaultTarget); defaultTarget != "" {

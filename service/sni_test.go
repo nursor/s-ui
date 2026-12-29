@@ -13,13 +13,17 @@ import (
 )
 
 // sniService gives a service on a fake nginx and a fresh database, and
-// stops nginx when the test ends. Shutdown arrives with sni_apply.go (the
-// next task), which switches this cleanup to it.
+// stops nginx when the test ends. Its listen port is one the host has free:
+// the fake never binds, but Start is preceded by the panel's probe, and the
+// default 443 is taken on many a development host.
 func sniService(t *testing.T) (*SniService, string) {
 	t.Helper()
 	dir := testnginx.Install(t, testnginx.Foreground)
 	settingTestDB(t)
 	s := NewSniServiceWithManager(nginx.NewManager())
+	if err := s.SetSniSettings(true, testnginx.FreeListenPort(t), "", false); err != nil {
+		t.Fatal(err)
+	}
 	t.Cleanup(s.Shutdown)
 	return s, dir
 }
@@ -60,8 +64,12 @@ func TestSniRenderSkipsDisabledAndInvalidRows(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	listenPort, err := s.GetSniListenPort()
+	if err != nil {
+		t.Fatal(err)
+	}
 	for _, want := range []string{
-		"listen 443;",
+		fmt.Sprintf("listen %d;", listenPort),
 		"default          127.0.0.1:0;",
 		"chat.bing.com    127.0.0.1:35005;",
 		"www.bing.com    127.0.0.1:35004;",

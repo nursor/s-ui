@@ -9,6 +9,7 @@ import (
 
 	"github.com/alireza0/s-ui/database"
 	"github.com/alireza0/s-ui/database/model"
+	"github.com/alireza0/s-ui/logger"
 
 	"gorm.io/gorm"
 )
@@ -100,6 +101,11 @@ func (s *SniService) SaveRoute(actor, action string, data json.RawMessage) (Appl
 // warned, not stopped, when the listen port is one the core's inbounds
 // already use: nginx would fail to bind, and the status card says so. As in
 // SaveRoute, the error is for the write; nginx's answer is in NginxError.
+//
+// Unlike SaveRoute the audit row is not in a transaction with the write --
+// the settings are stored first, one key at a time -- so a row that cannot
+// be inserted is logged, with the actor, and the apply goes on: the stored
+// settings are what nginx has to run now, whatever became of the trail.
 func (s *SniService) SaveSettings(actor string, settings SniSettings) (ApplyResult, error) {
 	// validateRoute refuses a loopback target on the listen port; moving the
 	// port onto such a target must be refused too, or nginx dials itself.
@@ -121,7 +127,10 @@ func (s *SniService) SaveSettings(actor string, settings SniSettings) (ApplyResu
 	}
 	obj, _ := json.Marshal(settings) // a plain struct: cannot fail
 	if err := recordChanges(database.GetDB(), model.Changes{DateTime: time.Now().Unix(), Actor: actor, Key: "sni", Action: "settings", Obj: obj}); err != nil {
-		return ApplyResult{}, err
+		// The settings are stored already. Returning here would answer "not
+		// saved" while the page re-reads and shows the new port, and nginx
+		// kept the old one.
+		logger.Warningf("sni: settings saved by %s without an audit row: %v", actor, err)
 	}
 	result, err := s.Apply()
 	if err != nil && result.NginxError == "" {

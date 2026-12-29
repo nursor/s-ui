@@ -48,7 +48,9 @@ func nginxSaid(a *ApiService, line string) bool {
 
 // sniApi gives an ApiService whose SNI service runs a fake nginx, on a
 // fresh database, plus the fake's directory (testnginx.Reject/Accept). The
-// other services are zero values: the SNI handlers never reach them.
+// other services are zero values: the SNI handlers never reach them. The
+// listen port is one the host has free: Start is preceded by the panel's
+// probe, and the default 443 is taken on many a development host.
 func sniApi(t *testing.T) (*ApiService, string) {
 	t.Helper()
 	dir := testnginx.Install(t, testnginx.Foreground)
@@ -63,6 +65,9 @@ func sniApi(t *testing.T) (*ApiService, string) {
 		}
 	})
 	svc := service.NewSniServiceWithManager(nginx.NewManager())
+	if err := svc.SetSniSettings(true, testnginx.FreeListenPort(t), "", false); err != nil {
+		t.Fatal(err)
+	}
 	t.Cleanup(svc.Shutdown)
 	return &ApiService{SniService: *svc}, dir
 }

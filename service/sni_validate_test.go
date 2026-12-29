@@ -197,3 +197,39 @@ func TestSetSniSettingsValidation(t *testing.T) {
 		t.Errorf("an empty default target was refused: %v", err)
 	}
 }
+
+// The port guards fail closed. A listen port equal to the panel's or the
+// subscription server's passes nginx -t -- EADDRINUSE is the one bind error
+// it tolerates -- and the master would die at every start instead of the
+// operator getting this message. By now the panel is serving, so those rows
+// exist; a read that fails is a real fault and is returned, not skipped.
+func TestSetSniSettingsFailsClosedWhenAPortCannotBeRead(t *testing.T) {
+	settingTestDB(t)
+	s := &SniService{}
+	before, err := s.Settings()
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, c := range []struct{ name, key string }{
+		{"panel", "webPort"},
+		{"subscription", "subPort"},
+	} {
+		original, err := s.getString(c.key)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := s.setString(c.key, "not-a-port"); err != nil {
+			t.Fatal(err)
+		}
+		want := "reading the " + c.name + " port"
+		if err := s.SetSniSettings(true, 443, "10.0.0.2:9443", true); err == nil || !strings.Contains(err.Error(), want) {
+			t.Errorf("with %s unreadable: SetSniSettings = %v; want an error mentioning %q", c.key, err, want)
+		}
+		if after, err := s.Settings(); err != nil || after != before {
+			t.Errorf("with %s unreadable: a refused save changed the settings: %+v -> %+v (%v)", c.key, before, after, err)
+		}
+		if err := s.setString(c.key, original); err != nil {
+			t.Fatal(err)
+		}
+	}
+}

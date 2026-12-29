@@ -21,6 +21,10 @@ var (
 	ErrAlreadyRunning = errors.New("nginx is already running")
 	ErrStopping       = errors.New("nginx is stopping, try again in a few seconds")
 	ErrUnavailable    = errors.New("nginx is not available")
+	// ErrDiedOnStart is StartConfirmed's answer when the master exits inside
+	// its grace: it came up and died -- on a port it could not bind, say --
+	// and the error carries the master's last output.
+	ErrDiedOnStart = errors.New("nginx exited right after starting")
 )
 
 const (
@@ -123,6 +127,16 @@ func (r *ringBuffer) LastLine() string {
 	return lines[0]
 }
 
+// Clear empties the ring and the pending tail: a new run starts with an
+// empty log, so what is shown and reported is that run's alone.
+func (r *ringBuffer) Clear() {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	clear(r.lines)
+	r.lines = r.lines[:0]
+	r.pending = nil
+}
+
 // Manager runs one nginx master in the foreground as a child of this
 // process and talks to it with signals: SIGHUP reloads, SIGTERM stops.
 type Manager struct {
@@ -144,8 +158,10 @@ type Manager struct {
 	lastReloadAt  time.Time
 	lastExitError string
 
-	// out is never reset: LastOutput deliberately spans runs, so the lines
-	// before a crash stay readable after a restart.
+	// out holds the current run's output -- Start clears it, so the card's
+	// log and the dying line StartConfirmed reports are this master's, not a
+	// previous one's. The lines before a crash stay readable until the next
+	// start.
 	out *ringBuffer
 }
 
@@ -183,7 +199,11 @@ func (m *Manager) unavailableErr() error {
 }
 
 // Test runs nginx -t: nginx parses its whole main config, the included
-// confPath among it, without binding a port or writing a pid file. The
+// confPath among it, and opens what the config names. That includes binding
+// the listen sockets: EADDRINUSE is the one bind error -t tolerates -- a
+// port someone else holds is Start's to report, not Test's -- while any
+// other, EACCES on a privileged port say, fails here. It also creates the
+// pid and log files, empty, and leaves them behind; it never serves. The
 // error carries nginx's stderr. It runs inside an HTTP handler and under
 // the apply lock, so a hang here would block every apply -- hence the
 // timeout.
@@ -262,8 +282,46 @@ func (m *Manager) Start() error {
 	m.pid, m.pgid = cmd.Process.Pid, cmd.Process.Pid
 	m.startedAt = time.Now()
 	m.lastExitError = ""
+	// The ring is this run's alone: a stale [emerg] under a healthy pid, or
+	// a dying line from another master, is a lie on the card. The previous
+	// pump has returned by now -- wait sits on pumpDone before it closes
+	// done, and every caller holds the apply lock -- or was given up on after
+	// drainWait, and a stuck worker's late lines are nobody's to show either.
+	m.out.Clear()
 	go m.wait(cmd, m.done, pumpDone)
 	return nil
+}
+
+// StartConfirmed is Start plus a watch on the run for grace. Start's nil only
+// means fork and exec went well; a master that cannot bind dies within
+// milliseconds -- too late for -t, which tolerates a busy port, and too early
+// for the page to call it anything but a crash. When done closes inside the
+// grace the exit is reported as the start's error, with the master's last
+// output in it; past the grace the master is taken as up. Only Start paths
+// use it: a reload is applied by the master on its own time, and there is
+// nothing to watch. Callers hold the apply lock, so no other Start can
+// replace done meanwhile.
+func (m *Manager) StartConfirmed(grace time.Duration) error {
+	if err := m.Start(); err != nil {
+		return err
+	}
+	// done is read under the lock: it is the one Start just made, and nothing
+	// else can replace it while the caller holds the apply lock.
+	m.mu.Lock()
+	done := m.done
+	m.mu.Unlock()
+	select {
+	case <-done:
+		// wait records the exit before it closes done, and the pump has
+		// delivered the dying words by then; the ring has its own lock.
+		last := m.out.LastLine()
+		if last == "" {
+			return ErrDiedOnStart
+		}
+		return fmt.Errorf("%w: %s", ErrDiedOnStart, last)
+	case <-time.After(grace):
+		return nil
+	}
 }
 
 // wait reaps the master, clears the group it left behind and records the
@@ -298,10 +356,10 @@ func (m *Manager) wait(cmd *exec.Cmd, done chan struct{}, pumpDone <-chan struct
 	close(done)
 }
 
-// exitErrorLocked explains an exit for the status card. A stop this process
-// asked for is not an error -- not even when Wait reports it as one, which
-// it does: once Cancel has run, Wait returns the context's error even for
-// an exit 0.
+// exitErrorLocked explains an exit for the status card. The last line is
+// this run's: Start cleared the ring. A stop this process asked for is not
+// an error -- not even when Wait reports it as one, which it does: once
+// Cancel has run, Wait returns the context's error even for an exit 0.
 func (m *Manager) exitErrorLocked(err error) string {
 	if err == nil {
 		return ""
@@ -404,7 +462,8 @@ func (m *Manager) Status() Status {
 	}
 }
 
-// LastOutput returns up to n recent lines of nginx output, oldest first.
+// LastOutput returns up to n recent lines of the current run's nginx output,
+// oldest first; empty right after a start.
 func (m *Manager) LastOutput(n int) []string {
 	return m.out.Last(n)
 }

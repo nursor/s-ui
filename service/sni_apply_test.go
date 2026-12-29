@@ -1,7 +1,10 @@
 package service
 
 import (
+	"fmt"
+	"net"
 	"os"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -21,9 +24,11 @@ func readConf(t *testing.T, path string) string {
 	return string(b)
 }
 
-// waitUntil polls cond for two seconds and returns whether it held.
+// waitUntil polls cond for up to five seconds and returns the moment it
+// holds. The budget is a ceiling, not the wait: a loaded or -race host, or
+// one that assesses a new executable before its first run (macOS, ~0.5 s).
 func waitUntil(cond func() bool) bool {
-	deadline := time.Now().Add(2 * time.Second)
+	deadline := time.Now().Add(5 * time.Second)
 	for time.Now().Before(deadline) {
 		if cond() {
 			return true
@@ -47,6 +52,10 @@ func nginxSaid(s *SniService, line string) bool {
 
 func TestSniApplyStartsReloadsAndKeepsTheRunningConfig(t *testing.T) {
 	s, dir := sniService(t)
+	listenPort, err := s.GetSniListenPort()
+	if err != nil {
+		t.Fatal(err)
+	}
 	addRoute(t, model.SniRoute{Enable: true, ServerName: "www.bing.com", Target: "127.0.0.1:35004"})
 
 	result, err := s.Apply()
@@ -60,7 +69,7 @@ func TestSniApplyStartsReloadsAndKeepsTheRunningConfig(t *testing.T) {
 		t.Fatal("the fake nginx never reported its traps installed")
 	}
 	st, err := s.Status()
-	if err != nil || !st.Running || st.Pid == 0 || !st.Enabled || st.ListenPort != 443 || st.LastAppliedAt == 0 {
+	if err != nil || !st.Running || st.Pid == 0 || !st.Enabled || st.ListenPort != listenPort || st.LastAppliedAt == 0 {
 		t.Fatalf("Status = %+v, %v", st, err)
 	}
 	pid := st.Pid
@@ -114,6 +123,176 @@ func TestSniApplyStartsReloadsAndKeepsTheRunningConfig(t *testing.T) {
 	}
 }
 
+// A master that dies on its first bind -- a host nginx holding 443 beside
+// the container under --network host, which nginx -t tolerates -- is not an
+// applied start: the page gets nginx's last words instead of a green toast
+// followed by a red chip. The file stays: it passed -t, the failure is the
+// environment's.
+func TestSniApplyReportsAMasterThatDiesOnStart(t *testing.T) {
+	s, dir := sniService(t)
+	addRoute(t, model.SniRoute{Enable: true, ServerName: "www.bing.com", Target: "127.0.0.1:35004"})
+	testnginx.SetBody(t, dir, testnginx.BindFail)
+
+	result, err := s.Apply()
+	if err == nil || result.Applied || !strings.Contains(result.NginxError, "Address already in use") {
+		t.Fatalf("Apply into a dying master = %+v, %v; want it refused with nginx's last output", result, err)
+	}
+	if st, _ := s.Status(); st.Running || st.LastAppliedAt != 0 {
+		t.Errorf("a start that died counts as running or applied: %+v", st)
+	}
+	if conf := readConf(t, s.manager.ConfPath()); !strings.Contains(conf, "www.bing.com") {
+		t.Errorf("the config that passed -t was not kept:\n%s", conf)
+	}
+}
+
+// A listen port another process holds passes nginx -t, and the master that
+// then tries it prints [emerg] every 500 ms, five times, and dies at ~2.6 s
+// -- past any honest start grace, so the green toast still preceded the red
+// chip (e2e round 3: a host nginx on 443 beside the container). The port is
+// probed before Start instead. The fake never binds, which is why this has
+// to be a probe and why the fake starting fine is the red.
+func TestSniApplyRefusesAListenPortAnotherProcessHolds(t *testing.T) {
+	s, _ := sniService(t)
+	addRoute(t, model.SniRoute{Enable: true, ServerName: "www.bing.com", Target: "127.0.0.1:35004"})
+	holder, err := net.Listen("tcp4", "0.0.0.0:0") // the probe binds 0.0.0.0 as well
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer holder.Close()
+	port := holder.Addr().(*net.TCPAddr).Port
+	if err := s.SetSniSettings(true, port, "", false); err != nil {
+		t.Fatal(err)
+	}
+
+	result, err := s.Apply()
+	if err == nil || result.Applied || !strings.Contains(result.NginxError, "listen port") || !strings.Contains(result.NginxError, strconv.Itoa(port)) {
+		t.Fatalf("Apply onto a held port = %+v, %v; want it refused, naming the port", result, err)
+	}
+	if st, _ := s.Status(); st.Running || st.LastAppliedAt != 0 || len(st.LastOutput) != 0 {
+		t.Errorf("nginx was started onto a held port: %+v", st)
+	}
+	if s.state.appliedPort.Load() != 0 {
+		t.Errorf("a refused start stored the port as applied: %d", s.state.appliedPort.Load())
+	}
+	if conf := readConf(t, s.manager.ConfPath()); !strings.Contains(conf, "www.bing.com") {
+		t.Errorf("the config that passed -t was not kept:\n%s", conf)
+	}
+
+	// Once the port is free, the same config applies.
+	if err := holder.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if result, err := s.Apply(); err != nil || !result.Applied {
+		t.Fatalf("Apply after the port was freed = %+v, %v; want applied", result, err)
+	}
+	if conf := readConf(t, s.manager.ConfPath()); !strings.Contains(conf, fmt.Sprintf("listen %d;", port)) {
+		t.Errorf("the config on disk lacks the held port:\n%s", conf)
+	}
+	if got := s.state.appliedPort.Load(); got != int64(port) {
+		t.Errorf("applied port after the start = %d; want %d", got, port)
+	}
+}
+
+// A listen-port change reaches a running master through a reload, and nginx
+// binds the new port on reload: when another process holds it, the master logs
+// [emerg], keeps its old configuration and its old listener, and -t tolerated
+// the port -- so the page said applied, lastAppliedAt advanced, with nginx
+// still on the old port (e2e round 4). The changed port is probed before the
+// signal; the refusal is the Start refusal's twin: the file stays, it passed
+// -t, the master keeps the config it runs, and nothing counts as applied.
+func TestSniApplyRefusesAChangedListenPortAnotherProcessHolds(t *testing.T) {
+	s, _ := sniService(t)
+	addRoute(t, model.SniRoute{Enable: true, ServerName: "www.bing.com", Target: "127.0.0.1:35004"})
+	if result, err := s.Apply(); err != nil || !result.Applied {
+		t.Fatalf("Apply = %+v, %v", result, err)
+	}
+	// The fake prints "started" only once its signal traps are in place; a
+	// SIGHUP that lands before `trap '' HUP` was read kills it.
+	if !waitUntil(func() bool { return nginxSaid(s, "started") }) {
+		t.Fatal("the fake nginx never reported its traps installed")
+	}
+	before, _ := s.Status()
+	// The stamp is a sentinel: the real ones are seconds apart at most, which
+	// a "did not change" check cannot see.
+	s.state.lastAppliedAt.Store(1)
+
+	holder, err := net.Listen("tcp4", "0.0.0.0:0") // the probe binds 0.0.0.0 as well
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer holder.Close()
+	port := holder.Addr().(*net.TCPAddr).Port
+	if err := s.SetSniSettings(true, port, "", false); err != nil {
+		t.Fatal(err)
+	}
+
+	result, err := s.Apply()
+	if want := fmt.Sprintf("listen port %d is taken by another process", port); err == nil || result.Applied || !strings.Contains(result.NginxError, want) {
+		t.Fatalf("Apply with the port changed onto a held one = %+v, %v; want it refused, naming the port", result, err)
+	}
+	after, _ := s.Status()
+	if !after.Running || after.Pid != before.Pid || after.LastAppliedAt != 1 {
+		t.Errorf("the refused reload touched the master or counted as applied: before %+v after %+v", before, after)
+	}
+	if conf := readConf(t, s.manager.ConfPath()); !strings.Contains(conf, fmt.Sprintf("listen %d;", port)) {
+		t.Errorf("the config that passed -t was not kept:\n%s", conf)
+	}
+
+	// Once the port is free, the same config applies -- through a reload,
+	// the master being up -- and the port is then the master's own.
+	if err := holder.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if result, err := s.Apply(); err != nil || !result.Applied {
+		t.Fatalf("Apply after the port was freed = %+v, %v; want applied", result, err)
+	}
+	if after, _ := s.Status(); !after.Running || after.Pid != before.Pid || after.LastAppliedAt == 1 {
+		t.Errorf("the reload replaced the master or was not recorded: %+v", after)
+	}
+	// The master now runs this port: an apply that leaves it alone must not
+	// probe it. The test holds it, as the probe would find the master itself.
+	holder, err = net.Listen("tcp4", fmt.Sprintf("0.0.0.0:%d", port))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer holder.Close()
+	if result, err := s.Apply(); err != nil || !result.Applied {
+		t.Fatalf("Apply with the port unchanged = %+v, %v; want applied, the port not probed", result, err)
+	}
+}
+
+// The port the master already holds is its own: a reload that leaves the port
+// alone must not probe it, or every apply would be refused -- nginx is the
+// process holding the port. (The fake never binds, so the test holds the port
+// in nginx's stead.)
+func TestSniApplyDoesNotProbeThePortTheMasterAlreadyHolds(t *testing.T) {
+	s, _ := sniService(t)
+	addRoute(t, model.SniRoute{Enable: true, ServerName: "www.bing.com", Target: "127.0.0.1:35004"})
+	if result, err := s.Apply(); err != nil || !result.Applied {
+		t.Fatalf("Apply = %+v, %v", result, err)
+	}
+	if !waitUntil(func() bool { return nginxSaid(s, "started") }) {
+		t.Fatal("the fake nginx never reported its traps installed")
+	}
+	port, err := s.GetSniListenPort()
+	if err != nil {
+		t.Fatal(err)
+	}
+	holder, err := net.Listen("tcp4", fmt.Sprintf("0.0.0.0:%d", port))
+	if err != nil {
+		t.Fatalf("holding the port the master runs on (the fake never binds): %v", err)
+	}
+	defer holder.Close()
+
+	addRoute(t, model.SniRoute{Enable: true, ServerName: "chat.bing.com", Target: "127.0.0.1:35005"})
+	if result, err := s.Apply(); err != nil || !result.Applied {
+		t.Fatalf("Apply with the port unchanged and held = %+v, %v; want applied, the port not probed", result, err)
+	}
+	if conf := readConf(t, s.manager.ConfPath()); !strings.Contains(conf, "chat.bing.com") {
+		t.Errorf("the reload did not follow the table:\n%s", conf)
+	}
+}
+
 func TestSniApplyStopsNginxWhenDisabled(t *testing.T) {
 	s, _ := sniService(t)
 	addRoute(t, model.SniRoute{Enable: true, ServerName: "www.bing.com", Target: "127.0.0.1:35004"})
@@ -128,6 +307,9 @@ func TestSniApplyStopsNginxWhenDisabled(t *testing.T) {
 	}
 	if st, _ := s.Status(); st.Running || st.Enabled {
 		t.Errorf("nginx is still running with routing disabled: %+v", st)
+	}
+	if s.state.appliedPort.Load() != 0 {
+		t.Errorf("the stop left a port recorded as applied: %d", s.state.appliedPort.Load())
 	}
 	// Applying again is fine and starts nothing.
 	if result, err := s.Apply(); err != nil || !result.Applied || s.manager.Running() {
@@ -207,13 +389,15 @@ func TestSniRestartReplacesTheProcess(t *testing.T) {
 		t.Errorf("Restart kept the old master: before %+v after %+v", before, after)
 	}
 
-	// A crash is on the card until a restart succeeds.
+	// A master that dies at once is the restart's error, with its last
+	// words, and the crash is on the card until a restart succeeds.
 	testnginx.SetBody(t, dir, "echo boom\nexit 3")
-	if result, err := s.Restart(); err != nil || !result.Applied {
-		t.Fatalf("Restart into a crashing nginx = %+v, %v", result, err)
+	if result, err := s.Restart(); err == nil || result.Applied || !strings.Contains(result.NginxError, "boom") {
+		t.Fatalf("Restart into a crashing nginx = %+v, %v; want it refused with the last output", result, err)
 	}
-	if !waitUntil(func() bool { st := s.manager.Status(); return !st.Running && st.LastExitError != "" }) {
-		t.Fatalf("the crash never reached the status: %+v", s.manager.Status())
+	// StartConfirmed returns only after the exit is recorded; no wait needed.
+	if st := s.manager.Status(); st.Running || !strings.Contains(st.LastExitError, "exit status 3") {
+		t.Fatalf("the crash never reached the status: %+v", st)
 	}
 	testnginx.SetBody(t, dir, testnginx.Foreground)
 	if result, err := s.Restart(); err != nil || !result.Applied {

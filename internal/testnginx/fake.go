@@ -9,6 +9,7 @@
 package testnginx
 
 import (
+	"net"
 	"os"
 	"path/filepath"
 	"testing"
@@ -29,6 +30,14 @@ const (
 	// way nginx's workers hold the master's: a master killed with SIGKILL
 	// leaves them behind, and Wait used to sit on the pipe they inherit.
 	Orphan = "trap '' HUP\ntrap 'exit 0' TERM\necho started\nsleep 30 &\nwait\n"
+	// BindFail dies on its first bind, the way a master does when another
+	// process holds the port -- which nginx -t tolerates, so the death is
+	// Start's to report. The emerg line is its last output.
+	BindFail = "echo started\necho 'nginx: [emerg] bind() to 0.0.0.0:443 failed (98: Address already in use)' >&2\nexit 1\n"
+	// Quiet is Foreground without the "started" line, for a test that reads
+	// the ring right after Start: nothing of this run's is in it yet, so
+	// whatever is there came from the previous run.
+	Quiet = "trap '' HUP\ntrap 'exit 0' TERM\nsleep 30 >/dev/null 2>&1 &\nwait\n"
 )
 
 // Install writes the fake binary and its body into a fresh directory, puts
@@ -67,6 +76,21 @@ func Accept(t testing.TB, dir string) {
 func SetBody(t testing.TB, dir, body string) {
 	t.Helper()
 	write(t, filepath.Join(dir, "body"), body, 0o644)
+}
+
+// FreeListenPort returns a TCP port nothing holds right now, found the way
+// the panel probes it before a Start (every interface, IPv4), so the answer
+// is the probe's. The fake never binds, but a test that starts it still
+// needs the port free, and 443 is taken on many a development host.
+func FreeListenPort(t testing.TB) int {
+	t.Helper()
+	l, err := net.Listen("tcp4", "0.0.0.0:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	port := l.Addr().(*net.TCPAddr).Port
+	_ = l.Close()
+	return port
 }
 
 func write(t testing.TB, path, content string, mode os.FileMode) {

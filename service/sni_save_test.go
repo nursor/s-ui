@@ -1,6 +1,7 @@
 package service
 
 import (
+	"fmt"
 	"sort"
 	"strings"
 	"testing"
@@ -67,13 +68,17 @@ func TestSniSaveRoute(t *testing.T) {
 	}
 
 	// Hard refusals write nothing -- not the table, not the log.
+	listenPort, err := s.GetSniListenPort()
+	if err != nil {
+		t.Fatal(err)
+	}
 	before := changes(t)
 	for name, c := range map[string]struct {
 		action string
 		data   any
 		want   string
 	}{
-		"edit into the listen port": {"edit", model.SniRoute{Id: saved.Id, Enable: true, ServerName: "www.bing.com", Target: "127.0.0.1:443"}, "listen port"},
+		"edit into the listen port": {"edit", model.SniRoute{Id: saved.Id, Enable: true, ServerName: "www.bing.com", Target: fmt.Sprintf("127.0.0.1:%d", listenPort)}, "listen port"},
 		"duplicate name":            {"new", model.SniRoute{Enable: true, ServerName: "WWW.BING.COM", Target: "127.0.0.1:35005"}, "already has a route"},
 		"missing id":                {"edit", model.SniRoute{Enable: true, ServerName: "a.bing.com", Target: "127.0.0.1:35005"}, "no id"},
 		"missing row":               {"edit", model.SniRoute{Id: 999, Enable: true, ServerName: "a.bing.com", Target: "127.0.0.1:35005"}, "not found"},
@@ -219,6 +224,29 @@ func TestSniSaveRollsBackWhenTheAuditRowCannotBeWritten(t *testing.T) {
 	}
 }
 
+// SaveSettings is not SaveRoute: the settings are stored before the audit
+// row is written, and nginx must be brought in line with them whatever
+// happened to the row. Returning there would answer "not saved" while the
+// settings are stored and nginx still runs the old port, under a page that
+// re-reads and shows the new one.
+func TestSniSaveSettingsAppliesAlthoughTheAuditRowCannotBeWritten(t *testing.T) {
+	s, _ := sniService(t)
+	if err := database.GetDB().Migrator().DropTable(&model.Changes{}); err != nil {
+		t.Fatal(err)
+	}
+
+	result, err := s.SaveSettings("admin", SniSettings{Enabled: true, ListenPort: 8443})
+	if err != nil || !result.Applied {
+		t.Fatalf("SaveSettings without the audit table = %+v, %v; want applied", result, err)
+	}
+	if conf := readConf(t, s.manager.ConfPath()); !strings.Contains(conf, "listen 8443;") {
+		t.Errorf("the new port is not in effect:\n%s", conf)
+	}
+	if st, _ := s.Status(); st.ListenPort != 8443 || !st.Running {
+		t.Errorf("Status = %+v; want the new port and nginx running", st)
+	}
+}
+
 // After Shutdown, Apply refuses with "panel is stopping" and no nginx
 // complaint; the committed save must still say why nothing was applied.
 func TestSniSaveAfterShutdownKeepsTheRowAndReportsWhy(t *testing.T) {
@@ -238,14 +266,18 @@ func TestSniSaveAfterShutdownKeepsTheRowAndReportsWhy(t *testing.T) {
 // move first. A disabled route is not rendered and does not count.
 func TestSniSaveSettingsRefusesAPortARoutePointsAt(t *testing.T) {
 	s, _ := sniService(t)
+	before, err := s.Status()
+	if err != nil {
+		t.Fatal(err)
+	}
 	addRoute(t, model.SniRoute{Enable: true, ServerName: "a.bing.com", Target: "127.0.0.1:8443"})
 	addRoute(t, model.SniRoute{Enable: false, ServerName: "off.bing.com", Target: "127.0.0.1:9443"})
 
-	_, err := s.SaveSettings("admin", SniSettings{Enabled: true, ListenPort: 8443})
+	_, err = s.SaveSettings("admin", SniSettings{Enabled: true, ListenPort: 8443})
 	if err == nil || !strings.Contains(err.Error(), "a.bing.com") || !strings.Contains(err.Error(), "8443") {
 		t.Errorf("the port a route points at was accepted: %v", err)
 	}
-	if st, _ := s.Status(); st.ListenPort != 443 {
+	if st, _ := s.Status(); st.ListenPort != before.ListenPort {
 		t.Errorf("a refused save changed the port: %+v", st)
 	}
 	if rows := changes(t); len(rows) != 0 {

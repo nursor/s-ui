@@ -20,9 +20,11 @@ func testManager(t *testing.T, body string) (*Manager, string) {
 	return NewManager(), dir
 }
 
-// waitUntil polls cond for two seconds and returns whether it held.
+// waitUntil polls cond for up to five seconds and returns the moment it
+// holds. The budget is a ceiling, not the wait: a loaded or -race host, or
+// one that assesses a new executable before its first run (macOS, ~0.5 s).
 func waitUntil(cond func() bool) bool {
-	deadline := time.Now().Add(2 * time.Second)
+	deadline := time.Now().Add(5 * time.Second)
 	for time.Now().Before(deadline) {
 		if cond() {
 			return true
@@ -36,8 +38,8 @@ func outputHas(m *Manager, line string) bool {
 	return outputCount(m, line) > 0
 }
 
-// outputCount counts the lines equal to line; the ring buffer spans runs,
-// so a second run's "started" makes two.
+// outputCount counts the lines equal to line in the current run: Start
+// clears the ring, so nothing of a previous run's is in it.
 func outputCount(m *Manager, line string) int {
 	n := 0
 	for _, l := range m.LastOutput(50) {
@@ -108,6 +110,114 @@ func TestManagerLifecycle(t *testing.T) {
 	}
 }
 
+func TestManagerStartConfirmed(t *testing.T) {
+	// Start's nil means fork went well; a master that cannot bind dies within
+	// milliseconds, and only watching the run for a grace sees it.
+	t.Run("a master that dies inside the grace is the start's error", func(t *testing.T) {
+		// The grace here is exitWait, not the 50 ms of the next case: this
+		// is the fake's first exec, and a host that assesses a new
+		// executable before running it (macOS syspolicyd, ~0.5 s) holds the
+		// script's first line past any tighter grace. In the service the
+		// fake is warm by the time Start runs -- -t ran it first. The
+		// grace only bounds the wait if the master never dies; the death
+		// itself ends it at once.
+		m, _ := testManager(t, testnginx.BindFail)
+		err := m.StartConfirmed(exitWait)
+		if !errors.Is(err, ErrDiedOnStart) || !strings.Contains(err.Error(), "Address already in use") {
+			t.Errorf("StartConfirmed = %v; want ErrDiedOnStart carrying the emerg line", err)
+		}
+		if m.Running() {
+			t.Error("the dead master is still reported as running")
+		}
+	})
+	t.Run("a master alive after the grace is started", func(t *testing.T) {
+		m, _ := testManager(t, testnginx.Foreground)
+		t.Cleanup(func() { _ = m.Stop() })
+		begin := time.Now()
+		if err := m.StartConfirmed(50 * time.Millisecond); err != nil {
+			t.Fatalf("StartConfirmed: %v", err)
+		}
+		if elapsed := time.Since(begin); elapsed > 2*time.Second {
+			t.Errorf("StartConfirmed took %s, want about the grace", elapsed)
+		}
+		if !m.Running() {
+			t.Error("the master is not reported as running")
+		}
+	})
+	t.Run("a Start that fails is returned as it was", func(t *testing.T) {
+		t.Setenv("PATH", t.TempDir()) // no nginx anywhere
+		m := NewManager()
+		if err := m.StartConfirmed(50 * time.Millisecond); !errors.Is(err, ErrUnavailable) {
+			t.Errorf("StartConfirmed without nginx = %v, want ErrUnavailable", err)
+		}
+	})
+}
+
+// The ring is per run. The card's log under a healthy pid must not show the
+// previous master's [emerg] lines -- e2e round 3 found twelve, from two dead
+// masters -- so Start clears it before the new pump can write.
+func TestManagerStartClearsTheOutputRing(t *testing.T) {
+	m, dir := testManager(t, testnginx.BindFail)
+	if err := m.Start(); err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	if !waitUntil(func() bool { return !m.Running() }) {
+		t.Fatal("the first master never died")
+	}
+	if got := strings.Join(m.LastOutput(50), "\n"); !strings.Contains(got, "Address already in use") {
+		t.Fatalf("the first run's lines are not in the ring, so the test would prove nothing: %q", got)
+	}
+	testnginx.SetBody(t, dir, testnginx.Quiet)
+	if err := m.Start(); err != nil {
+		t.Fatalf("Start again: %v", err)
+	}
+	t.Cleanup(func() { _ = m.Stop() })
+	if got := m.LastOutput(50); len(got) != 0 {
+		t.Errorf("the previous run's lines are still in the ring after Start: %q", got)
+	}
+}
+
+// The dying line StartConfirmed reports, and the one the card shows, are the
+// dead master's own. A master that dies without printing used to be reported
+// with the previous master's last line -- e2e round 3: one from 1.5 minutes
+// and another pid ago.
+func TestManagerDyingLineIsTheDeadMasterOwn(t *testing.T) {
+	const noise = "old noise from the previous master"
+	runNoise := func(t *testing.T) (*Manager, string) {
+		t.Helper()
+		m, dir := testManager(t, "echo "+noise+"\nexit 3\n")
+		if err := m.Start(); err != nil {
+			t.Fatalf("Start: %v", err)
+		}
+		if !waitUntil(func() bool { return !m.Running() }) {
+			t.Fatal("the previous master never died")
+		}
+		return m, dir
+	}
+	t.Run("a master that dies with words of its own is reported with them", func(t *testing.T) {
+		m, dir := runNoise(t)
+		testnginx.SetBody(t, dir, testnginx.BindFail)
+		err := m.StartConfirmed(exitWait)
+		if !errors.Is(err, ErrDiedOnStart) || !strings.Contains(err.Error(), "Address already in use") || strings.Contains(err.Error(), noise) {
+			t.Errorf("StartConfirmed = %v; want ErrDiedOnStart with the new master's line and none of the old", err)
+		}
+		if st := m.Status(); !strings.Contains(st.LastExitError, "Address already in use") || strings.Contains(st.LastExitError, noise) {
+			t.Errorf("LastExitError = %q; want the dead master's own line", st.LastExitError)
+		}
+	})
+	t.Run("a master that dies silent is not reported with the previous one's words", func(t *testing.T) {
+		m, dir := runNoise(t)
+		testnginx.SetBody(t, dir, "exit 3\n")
+		err := m.StartConfirmed(exitWait)
+		if !errors.Is(err, ErrDiedOnStart) || strings.Contains(err.Error(), noise) {
+			t.Errorf("StartConfirmed = %v; want ErrDiedOnStart without the previous master's line", err)
+		}
+		if st := m.Status(); strings.Contains(st.LastExitError, noise) {
+			t.Errorf("LastExitError = %q; carries the previous master's line", st.LastExitError)
+		}
+	})
+}
+
 func TestManagerStopKillsAStubbornMaster(t *testing.T) {
 	if testing.Short() {
 		t.Skip("waits out the exit delay")
@@ -155,7 +265,7 @@ func TestManagerStopKillsAStubbornMaster(t *testing.T) {
 	if err := <-stopped; err != nil {
 		t.Fatalf("Stop: %v", err)
 	}
-	if elapsed := time.Since(begin); elapsed < 4*time.Second || elapsed > 9*time.Second {
+	if elapsed := time.Since(begin); elapsed < 4*time.Second || elapsed > 12*time.Second {
 		t.Errorf("Stop took %s, want about the %s exit delay", elapsed, exitWait)
 	}
 	st := m.Status()
@@ -191,7 +301,7 @@ func TestManagerNoticesAKilledMasterWhileAWorkerHoldsThePipe(t *testing.T) {
 	}
 	// Noticed at once, not when WaitDelay gives up on the pipe.
 	if !waitUntil(func() bool { return !m.Running() }) {
-		t.Fatalf("the kill was not noticed within 2s: %+v", m.Status())
+		t.Fatalf("the kill was not noticed within the wait window: %+v", m.Status())
 	}
 	st := m.Status()
 	if !strings.Contains(st.LastExitError, "signal: killed") || !strings.Contains(st.LastExitError, "started") {
@@ -203,13 +313,15 @@ func TestManagerNoticesAKilledMasterWhileAWorkerHoldsThePipe(t *testing.T) {
 	}
 
 	// A restart right after finds the port free, and a stop with the worker
-	// holding the pipe no longer sits out the exit delay either. The second
-	// "started" is the readiness signal: Start sets pid itself, so Status
-	// would answer with it before the master has run a single line.
+	// holding the pipe no longer sits out the exit delay either. The new
+	// run's "started" is the readiness signal -- the ring was cleared at
+	// Start, so one line means this master's -- because Start sets pid
+	// itself, and Status would answer with it before the master has run a
+	// single line.
 	if err := m.Start(); err != nil {
 		t.Fatalf("Start after the crash: %v", err)
 	}
-	if !waitUntil(func() bool { return outputCount(m, "started") == 2 }) {
+	if !waitUntil(func() bool { return outputHas(m, "started") }) {
 		t.Fatal("the restart never came up")
 	}
 	begin := time.Now()
@@ -366,6 +478,20 @@ func TestRingBuffer(t *testing.T) {
 		}
 		if got := r.Last(10); len(got) != 0 {
 			t.Errorf("an unterminated write produced lines: %q", got)
+		}
+	})
+
+	t.Run("Clear empties the ring and the pending tail", func(t *testing.T) {
+		r := newRingBuffer(200)
+		r.Write([]byte("one\npart"))
+		r.Clear()
+		if got := r.Last(10); got == nil || len(got) != 0 {
+			t.Errorf("Last(10) after Clear = %#v, want an empty non-nil slice", got)
+		}
+		// What the next run prints stands on its own, not glued to a stale tail.
+		r.Write([]byte("ial two\n"))
+		if got := r.Last(10); !slices.Equal(got, []string{"ial two"}) {
+			t.Errorf("Last(10) after Clear and a write = %q, want the new line alone", got)
 		}
 	})
 }

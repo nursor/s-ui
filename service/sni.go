@@ -34,6 +34,11 @@ type sniState struct {
 	applyMu       sync.Mutex // serializes Apply, Restart and Shutdown
 	stopped       bool       // the panel is stopping: nothing may start nginx (guarded by applyMu, like closed)
 	lastAppliedAt atomic.Int64
+	// appliedPort is the listen port the running master was last applied
+	// with; 0 when nothing is, or routing is off. A reload that changes the
+	// port probes the new one first (applyLocked); the port unchanged is
+	// nginx's own and is not probed. Stored only where lastAppliedAt is.
+	appliedPort atomic.Int64
 }
 
 var (
