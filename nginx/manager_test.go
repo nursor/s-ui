@@ -1,0 +1,314 @@
+//go:build !windows
+
+package nginx
+
+import (
+	"errors"
+	"fmt"
+	"slices"
+	"strings"
+	"syscall"
+	"testing"
+	"time"
+
+	"github.com/alireza0/s-ui/internal/testnginx"
+)
+
+func testManager(t *testing.T, body string) (*Manager, string) {
+	t.Helper()
+	dir := testnginx.Install(t, body)
+	return NewManager(), dir
+}
+
+// waitUntil polls cond for two seconds and returns whether it held.
+func waitUntil(cond func() bool) bool {
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		if cond() {
+			return true
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	return cond()
+}
+
+func outputHas(m *Manager, line string) bool {
+	for _, l := range m.LastOutput(50) {
+		if l == line {
+			return true
+		}
+	}
+	return false
+}
+
+// groupGone reports whether nothing is left in the process group, the
+// sleep the fake scripts leave behind included.
+func groupGone(pgid int) bool {
+	return syscall.Kill(-pgid, 0) == syscall.ESRCH
+}
+
+func TestManagerLifecycle(t *testing.T) {
+	m, _ := testManager(t, testnginx.Foreground)
+	t.Cleanup(func() { _ = m.Stop() })
+
+	if ok, reason := m.Available(); !ok {
+		t.Fatalf("manager is unavailable: %s", reason)
+	}
+	if err := m.Test(); err != nil {
+		t.Fatalf("Test: %v", err)
+	}
+	if err := m.Reload(); err != ErrNotRunning {
+		t.Fatalf("Reload before Start: %v, want ErrNotRunning", err)
+	}
+	if err := m.Start(); err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	if err := m.Start(); err != ErrAlreadyRunning {
+		t.Errorf("second Start: %v, want ErrAlreadyRunning", err)
+	}
+	if !waitUntil(func() bool { return outputHas(m, "started") }) {
+		t.Errorf("nginx output never reached the ring buffer: %v", m.LastOutput(50))
+	}
+	st := m.Status()
+	if !st.Running || st.Pid <= 0 || st.StartedAt == 0 {
+		t.Errorf("Status after Start: %+v", st)
+	}
+	m.mu.Lock()
+	pgid := m.pgid
+	m.mu.Unlock()
+
+	if err := m.Reload(); err != nil {
+		t.Fatalf("Reload: %v", err)
+	}
+	if st = m.Status(); st.LastReloadAt == 0 {
+		t.Error("Reload was not recorded in Status")
+	}
+	if err := m.Stop(); err != nil {
+		t.Fatalf("Stop: %v", err)
+	}
+	st = m.Status()
+	if st.Running || st.Pid != 0 || st.LastExitError != "" {
+		t.Errorf("Status after a clean Stop: %+v", st)
+	}
+	if !waitUntil(func() bool { return groupGone(pgid) }) {
+		t.Errorf("process group %d survived Stop", pgid)
+	}
+	if err := m.Reload(); err != ErrNotRunning {
+		t.Errorf("Reload after Stop: %v, want ErrNotRunning", err)
+	}
+	if err := m.Stop(); err != nil {
+		t.Errorf("Stop when not running: %v", err)
+	}
+}
+
+func TestManagerStopKillsAStubbornMaster(t *testing.T) {
+	if testing.Short() {
+		t.Skip("waits out the exit delay")
+	}
+	m, _ := testManager(t, testnginx.Stubborn)
+	if err := m.Start(); err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	t.Cleanup(func() { _ = m.Stop() })
+	if !waitUntil(func() bool { return outputHas(m, "started") }) {
+		t.Fatalf("nginx never started: %v", m.LastOutput(50))
+	}
+	m.mu.Lock()
+	pgid := m.pgid
+	m.mu.Unlock()
+
+	stopped := make(chan error, 1)
+	begin := time.Now()
+	go func() { stopped <- m.Stop() }()
+
+	// While the stop is in flight nothing may start or reload: a new
+	// process's bookkeeping would be wiped by the stop's cleanup.
+	if !waitUntil(func() bool {
+		m.mu.Lock()
+		defer m.mu.Unlock()
+		return m.stopping
+	}) {
+		t.Fatal("Stop never marked the manager as stopping")
+	}
+	if err := m.Start(); err != ErrStopping {
+		t.Errorf("Start during Stop: %v, want ErrStopping", err)
+	}
+	if err := m.Reload(); err != ErrStopping {
+		t.Errorf("Reload during Stop: %v, want ErrStopping", err)
+	}
+	// Status must answer while Stop waits on the process.
+	answer := make(chan Status, 1)
+	go func() { answer <- m.Status() }()
+	select {
+	case <-answer:
+	case <-time.After(time.Second):
+		t.Fatal("Status blocked while Stop was in flight")
+	}
+
+	if err := <-stopped; err != nil {
+		t.Fatalf("Stop: %v", err)
+	}
+	if elapsed := time.Since(begin); elapsed < 4*time.Second || elapsed > 9*time.Second {
+		t.Errorf("Stop took %s, want about the %s exit delay", elapsed, exitWait)
+	}
+	st := m.Status()
+	if st.Running {
+		t.Error("nginx is still running after Stop")
+	}
+	if !strings.Contains(st.LastExitError, "已强制结束") {
+		t.Errorf("a forced kill was not reported: %q", st.LastExitError)
+	}
+	// Only the group SIGKILL clears the sleep the script left behind.
+	if !waitUntil(func() bool { return groupGone(pgid) }) {
+		t.Errorf("process group %d survived Stop", pgid)
+	}
+}
+
+func TestManagerReportsAnUnexpectedExit(t *testing.T) {
+	m, dir := testManager(t, "echo boom\nexit 3")
+	if err := m.Start(); err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	if !waitUntil(func() bool { return !m.Running() }) {
+		t.Fatal("the exit was never noticed")
+	}
+	st := m.Status()
+	if !strings.Contains(st.LastExitError, "exit status 3") || !strings.Contains(st.LastExitError, "boom") {
+		t.Errorf("exit report lacks the status or the last output: %q", st.LastExitError)
+	}
+
+	// A restart clears it: the card must not show a crash that is over.
+	testnginx.SetBody(t, dir, testnginx.Foreground)
+	if err := m.Start(); err != nil {
+		t.Fatalf("Start again: %v", err)
+	}
+	t.Cleanup(func() { _ = m.Stop() })
+	if st = m.Status(); st.LastExitError != "" {
+		t.Errorf("the old exit error survived a restart: %q", st.LastExitError)
+	}
+}
+
+func TestManagerTestReportsTheVerdict(t *testing.T) {
+	m, dir := testManager(t, testnginx.Foreground)
+	testnginx.Reject(t, dir)
+	err := m.Test()
+	if err == nil || !strings.Contains(err.Error(), "nginx -t") || !strings.Contains(err.Error(), `unknown "stream" directive`) {
+		t.Errorf("Test with a bad config: %v, want the nginx stderr", err)
+	}
+	testnginx.Accept(t, dir)
+	if err := m.Test(); err != nil {
+		t.Errorf("Test after the config was fixed: %v", err)
+	}
+}
+
+func TestManagerUnavailableWithoutNginx(t *testing.T) {
+	t.Setenv("PATH", t.TempDir())
+	m := NewManager()
+	if ok, reason := m.Available(); ok || reason != "nginx not found in PATH" {
+		t.Fatalf("Available = %v, %q", ok, reason)
+	}
+	for name, call := range map[string]func() error{
+		"Start":  m.Start,
+		"Test":   m.Test,
+		"Reload": m.Reload,
+		"Stop":   m.Stop,
+	} {
+		if err := call(); !errors.Is(err, ErrUnavailable) {
+			t.Errorf("%s without nginx: %v, want ErrUnavailable", name, err)
+		}
+	}
+	st := m.Status()
+	if st.Available || st.UnavailableReason == "" {
+		t.Errorf("Status without nginx: %+v", st)
+	}
+	if st.LastOutput == nil {
+		t.Error("Status.LastOutput is nil; the page expects a list")
+	}
+}
+
+func TestRingBuffer(t *testing.T) {
+	t.Run("a burst keeps every complete line", func(t *testing.T) {
+		// 60 lines of 100 bytes in one Write: 6000 bytes, past the 4096 cap
+		// on the pending tail. exec's copying goroutine coalesces bursts
+		// like this.
+		r := newRingBuffer(200)
+		var burst strings.Builder
+		for i := 0; i < 60; i++ {
+			fmt.Fprintf(&burst, "line %094d\n", i)
+		}
+		if burst.Len() != 6000 {
+			t.Fatalf("burst is %d bytes, want 6000", burst.Len())
+		}
+		if _, err := r.Write([]byte(burst.String())); err != nil {
+			t.Fatal(err)
+		}
+		got := r.Last(100)
+		if len(got) != 60 {
+			t.Fatalf("Last(100) kept %d of the 60 complete lines: %q", len(got), got)
+		}
+		for i, line := range got {
+			if want := fmt.Sprintf("line %094d", i); line != want {
+				t.Errorf("line %d = %q, want %q", i, line, want)
+			}
+		}
+	})
+
+	t.Run("splits on newline, trims CR, skips empty lines", func(t *testing.T) {
+		r := newRingBuffer(200)
+		r.Write([]byte("one\r\n\n\nthree\r\n\n"))
+		if got := r.Last(100); !slices.Equal(got, []string{"one", "three"}) {
+			t.Errorf("Last(100) = %q, want [one three]", got)
+		}
+	})
+
+	t.Run("holds a line until its newline arrives", func(t *testing.T) {
+		r := newRingBuffer(200)
+		r.Write([]byte("part"))
+		if got := r.Last(10); len(got) != 0 {
+			t.Errorf("a line without a newline was emitted early: %q", got)
+		}
+		r.Write([]byte("ial line\n"))
+		if got := r.Last(10); !slices.Equal(got, []string{"partial line"}) {
+			t.Errorf("Last(10) = %q, want [partial line]", got)
+		}
+	})
+
+	t.Run("Last returns the newest lines oldest first", func(t *testing.T) {
+		r := newRingBuffer(200)
+		for i := 1; i <= 8; i++ {
+			fmt.Fprintf(r, "%d\n", i)
+		}
+		if got := r.Last(5); !slices.Equal(got, []string{"4", "5", "6", "7", "8"}) {
+			t.Errorf("Last(5) = %q, want the newest five, oldest first", got)
+		}
+		for _, n := range []int{0, -1} {
+			if got := r.Last(n); got == nil || len(got) != 0 {
+				t.Errorf("Last(%d) = %#v, want an empty non-nil slice", n, got)
+			}
+		}
+		// The ring itself drops the oldest lines past its cap.
+		small := newRingBuffer(3)
+		for i := 1; i <= 5; i++ {
+			fmt.Fprintf(small, "%d\n", i)
+		}
+		if got := small.Last(5); !slices.Equal(got, []string{"3", "4", "5"}) {
+			t.Errorf("a ring of 3 kept %q after five lines, want [3 4 5]", got)
+		}
+	})
+
+	t.Run("bounds an unterminated tail", func(t *testing.T) {
+		r := newRingBuffer(200)
+		if _, err := r.Write([]byte(strings.Repeat("x", 10*1024))); err != nil {
+			t.Fatal(err)
+		}
+		r.mu.Lock()
+		pending := len(r.pending)
+		r.mu.Unlock()
+		if pending > 4096 {
+			t.Errorf("pending is %d bytes after a 10 KB write with no newline, want at most 4096", pending)
+		}
+		if got := r.Last(10); len(got) != 0 {
+			t.Errorf("an unterminated write produced lines: %q", got)
+		}
+	})
+}
