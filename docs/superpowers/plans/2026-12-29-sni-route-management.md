@@ -1621,13 +1621,14 @@ import (
 )
 
 // sniService gives a service on a fake nginx and a fresh database, and
-// shuts it down when the test ends.
+// stops nginx when the test ends. Shutdown arrives with sni_apply.go (the
+// next task), which switches this cleanup to it.
 func sniService(t *testing.T) (*SniService, string) {
 	t.Helper()
 	dir := testnginx.Install(t, testnginx.Foreground)
 	settingTestDB(t)
 	s := NewSniServiceWithManager(nginx.NewManager())
-	t.Cleanup(s.Shutdown)
+	t.Cleanup(func() { _ = s.manager.Stop() })
 	return s, dir
 }
 
@@ -2018,6 +2019,7 @@ EOF
 
 **Files:**
 - Create: `service/sni_apply.go`、`service/sni_apply_test.go`
+- Modify: `service/sni_test.go`（`sniService` 的清理从 `manager.Stop` 换成 `Shutdown`，一行）
 
 - [ ] **Step 1: 写失败的测试**
 
@@ -2346,7 +2348,7 @@ func (s *SniService) applyLocked() (ApplyResult, error) {
 	}
 
 	path := s.manager.ConfPath()
-	previous, hadPrevious := readConf(path)
+	previous, hadPrevious := readConfFile(path)
 	if err := writeFileAtomic(path, conf); err != nil {
 		result.NginxError = err.Error()
 		return result, err
@@ -2494,9 +2496,10 @@ func writeFileAtomic(path, content string) error {
 	return os.Rename(tmp, path)
 }
 
-// readConf returns the file nginx last accepted, for a rollback. A missing
-// file is not an error: there was nothing to restore.
-func readConf(path string) (string, bool) {
+// readConfFile returns the file nginx last accepted, for a rollback. A missing
+// file is not an error: there was nothing to restore. (The test file has its
+// own readConf(t, path); Go has no overloading, so the names differ.)
+func readConfFile(path string) (string, bool) {
 	b, err := os.ReadFile(path)
 	if err != nil {
 		return "", false
@@ -2515,6 +2518,8 @@ func restoreConf(path, content string, existed bool) error {
 }
 ```
 
+再把 `service/sni_test.go` 里 `sniService` 的清理 `t.Cleanup(func() { _ = s.manager.Stop() })` 换成 `t.Cleanup(s.Shutdown)`：现在关停要走 `Shutdown`（置 `stopped`/`closed`），而不只是停进程。
+
 - [ ] **Step 4: 跑测试确认通过**
 
 Run: `. ./build-tags.sh && go test -tags "$(tags_for test)" -ldflags "$(ldflags_for test)" ./service/ -run 'Sni' -v`
@@ -2523,7 +2528,7 @@ Expected: Task 5 的 4 个 + 本任务 6 个 `--- PASS`，`TestSniRestartReplace
 - [ ] **Step 5: 提交**
 
 ```bash
-git add service/sni_apply.go service/sni_apply_test.go
+git add service/sni_apply.go service/sni_apply_test.go service/sni_test.go
 git commit -m "$(cat <<'EOF'
 feat(sni): 应用配置——写文件、nginx -t、热重载与回滚
 
@@ -4792,3 +4797,16 @@ Expected: 全部通过。
 
 Run: `git status --short && git -C frontend status --short && git log --oneline main..feat/liang | head -20`
 Expected: 两个仓库都干净（`.serena/` 仍是 `??`，未提交）；`feat/liang` 上有本计划的 12 个任务提交 + 本计划文档。
+
+- [ ] **建 PR**（`feat/liang` → `main`）
+
+PR 描述的「验证」小节写 Task 11 的实际结果；「与 spec 的偏差」小节照抄下面这几条（都是审查时确认可接受的，不是遗漏）：
+
+- `/sni/save`、`/sni/settings`：写库成功但 nginx 拒绝 → `success:true` + `obj.nginxError`（spec §10 原文）；`/sni/reload`、`/sni/restart` 走 `sniResult`：`success = applied`、`msg = nginxError`。重载/重启的审计行记录的是 `ApplyResult`，不是空对象。
+- `Shutdown()` 放在 `cronJob.Stop()` 之前（spec §9 写的是之后）：两者都在 webServer 停下之后，效果相同。
+- 路由关闭时 `applyLocked` 也更新 `lastAppliedAt`（spec §8 说不要）：页面上没有用到这个字段的区别。
+- `seed()` 某条插入失败时不写 `sniSeeded`（spec §9/§13 说无论成败都写）：下次启动会重试，每一步按 `server_name` 幂等；这是未在 spec 中写明、也没有单测的行为。
+- 镜像里放了一个只含注释的 `/app/nginx.conf` 占位（spec §2.1 说不要复制）：让 `include` 目标总是存在、首次应用前 `nginx -t` 能过。
+- golden 文件在 `nginx/testdata/`（spec §13 写的是 `service/testdata/`）。
+- 刻意推迟到下一版：状态卡的「监听 :{端口}」、配置弹窗的复制按钮及 `sni.copy`/`sni.copied`。
+- 没有单测的路径：`applyLocked` 里「Reload 碰上刚死掉的 master → Stop 再 Start」的回退（无法确定性复现），以及 `Manager.Stop()` 在 nginx 已崩溃时直接返回、不清理进程组（依赖 worker 随 master 退出，由 Task 11 Step 4 端到端覆盖）。spec §13 的集成步骤 5–9（`openssl s_client` 逐条 SNI、连接中 `docker stop` 的时长、关闭路由 → 停止）没有进 Task 11，PR 里按 spec 列一遍，有条件就补做。
