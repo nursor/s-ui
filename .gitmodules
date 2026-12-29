@@ -1,4 +1,4 @@
 [submodule "frontend"]
 	path = frontend
-	url = git@github.com:liangsqrt/s-ui-frontend.git
+	url = https://github.com/liangsqrt/s-ui-frontend.git
 	branch = main
