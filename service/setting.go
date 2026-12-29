@@ -62,6 +62,13 @@ var protectedSettings = map[string]bool{
 	"version":         true,
 	"globalResetLast": true,
 	"maintenance":     true,
+	// The SNI page writes these together, with validation of its own
+	// (SetSniSettings); the settings form must not touch them singly.
+	"sniEnabled":       true,
+	"sniListenPort":    true,
+	"sniDefaultTarget": true,
+	"sniProxyProtocol": true,
+	"sniSeeded":        true,
 }
 
 var defaultValueMap = map[string]string{
@@ -101,6 +108,11 @@ var defaultValueMap = map[string]string{
 	"changesLog":         "true",
 	"changesAge":         "0",
 	"config":             defaultConfig,
+	"sniEnabled":         "true",
+	"sniListenPort":      "443",
+	"sniDefaultTarget":   "",
+	"sniProxyProtocol":   "false",
+	"sniSeeded":          "false",
 	"version":            config.GetVersion(),
 }
 
@@ -744,6 +756,70 @@ func (s *SettingService) GetMaintenance() (bool, error) {
 
 func (s *SettingService) SetMaintenance(enabled bool) error {
 	return s.setString("maintenance", strconv.FormatBool(enabled))
+}
+
+func (s *SettingService) GetSniEnabled() (bool, error) {
+	return s.getBool("sniEnabled")
+}
+
+func (s *SettingService) GetSniListenPort() (int, error) {
+	return s.getInt("sniListenPort")
+}
+
+func (s *SettingService) GetSniDefaultTarget() (string, error) {
+	return s.getString("sniDefaultTarget")
+}
+
+func (s *SettingService) GetSniProxyProtocol() (bool, error) {
+	return s.getBool("sniProxyProtocol")
+}
+
+// SetSniSettings validates the four SNI settings together and then writes
+// them one by one: a port nginx cannot bind, or a target that cannot be
+// written into the config, is refused before anything is written. The four
+// writes are not in a transaction, so a failure part-way is reported with the
+// earlier keys already stored; the page rewrites all four on the next save.
+func (s *SettingService) SetSniSettings(enabled bool, listenPort int, defaultTarget string, proxyProtocol bool) error {
+	if listenPort < 1 || listenPort > 65535 {
+		return fmt.Errorf("sni listen port %d is not in 1-65535", listenPort)
+	}
+	if webPort, err := s.GetPort(); err == nil && listenPort == webPort {
+		return fmt.Errorf("sni listen port %d is the panel's own port", listenPort)
+	}
+	if subPort, err := s.GetSubPort(); err == nil && listenPort == subPort {
+		return fmt.Errorf("sni listen port %d is the subscription server's port", listenPort)
+	}
+	if defaultTarget = strings.TrimSpace(defaultTarget); defaultTarget != "" {
+		target, err := normalizeTarget(defaultTarget)
+		if err != nil {
+			return fmt.Errorf("sni default target: %w", err)
+		}
+		if port, loop := loopbackPort(target); loop && port == listenPort {
+			return fmt.Errorf("sni default target %s points back at the listen port %d", target, listenPort)
+		}
+		defaultTarget = target
+	}
+	for _, kv := range [][2]string{
+		{"sniEnabled", strconv.FormatBool(enabled)},
+		{"sniListenPort", strconv.Itoa(listenPort)},
+		{"sniDefaultTarget", defaultTarget},
+		{"sniProxyProtocol", strconv.FormatBool(proxyProtocol)},
+	} {
+		if err := s.setString(kv[0], kv[1]); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// getSniSeeded reports whether the routes the static nginx.conf shipped
+// have been copied into the table (see SniService.seed).
+func (s *SettingService) getSniSeeded() (bool, error) {
+	return s.getBool("sniSeeded")
+}
+
+func (s *SettingService) markSniSeeded() error {
+	return s.setString("sniSeeded", "true")
 }
 
 func (s *SettingService) fileExists(path string) error {
