@@ -1,0 +1,26 @@
+# Managed by s-ui: the SNI routes are edited on the panel's SNI page and this
+# file is re-rendered on every change. Hand edits are overwritten.
+stream {
+    log_format sui_stream '$remote_addr [$time_local] $protocol $status '
+                          '$bytes_sent $bytes_received $session_time '
+                          '$ssl_preread_server_name -> $sui_backend';
+
+    map $ssl_preread_server_name $sui_backend {
+        default          127.0.0.1:0;
+        www.bing.com    127.0.0.1:35004;
+        chat.bing.com    127.0.0.1:35005;
+    }
+
+    access_log /var/log/nginx/stream_access.log sui_stream;
+    error_log stderr warn;
+
+    server {
+        listen 443;
+        ssl_preread on;
+        proxy_pass $sui_backend;
+        proxy_protocol off;
+        proxy_connect_timeout 5s;
+        proxy_timeout 300s;
+        proxy_buffer_size 16k;
+    }
+}

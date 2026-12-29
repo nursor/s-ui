@@ -106,3 +106,14 @@ func GetFrpLogDir() string {
 func GetFrpMirror() string {
 	return os.Getenv("SUI_FRP_MIRROR")
 }
+
+// GetNginxConfPath is the stream config the panel renders and nginx's main
+// config includes. The Docker image uses the default; a host install points
+// it at a file its distribution does not include by default (NGINX_INSTALL.md).
+func GetNginxConfPath() string {
+	p := os.Getenv("SUI_NGINX_CONF")
+	if p == "" {
+		p = "/app/nginx.conf"
+	}
+	return p
+}
