@@ -455,12 +455,14 @@ import (
 // Bodies for Install.
 const (
 	// Foreground exits 0 as soon as SIGTERM arrives, like nginx's fast
-	// shutdown. The sleep stands in for a worker; it must not hold the
-	// script's stdout, or Wait would sit on the pipe after the master is
-	// gone.
-	Foreground = "trap 'exit 0' TERM\necho started\nsleep 30 >/dev/null 2>&1 &\nwait\n"
+	// shutdown, and takes SIGHUP -- the reload signal -- without dying, like
+	// a master that re-read its config (ignored, not trapped: a trap would
+	// interrupt `wait`, and the script would run off its end and exit). The
+	// sleep stands in for a worker; it must not hold the script's stdout, or
+	// Wait would sit on the pipe after the master is gone.
+	Foreground = "trap '' HUP\ntrap 'exit 0' TERM\necho started\nsleep 30 >/dev/null 2>&1 &\nwait\n"
 	// Stubborn ignores SIGTERM -- the case WaitDelay's kill exists for.
-	Stubborn = "trap '' TERM\necho started\nsleep 30 >/dev/null 2>&1 &\nwait\n"
+	Stubborn = "trap '' HUP\ntrap '' TERM\necho started\nsleep 30 >/dev/null 2>&1 &\nwait\n"
 )
 
 // Install writes the fake binary and its body into a fresh directory, puts
@@ -1205,25 +1207,15 @@ EOF
 
 - [ ] **Step 1: 写失败的测试**
 
-新建 `service/sni_validate_test.go`：
+新建 `service/sni_validate_test.go`（`mustJSON` 用 `routing_test.go` 里现成的，同包不要再定义一份）：
 
 ```go
 package service
 
 import (
-	"encoding/json"
 	"strings"
 	"testing"
 )
-
-func mustJSON(t *testing.T, v any) json.RawMessage {
-	t.Helper()
-	b, err := json.Marshal(v)
-	if err != nil {
-		t.Fatal(err)
-	}
-	return b
-}
 
 func TestNormalizeTarget(t *testing.T) {
 	ok := map[string]string{
@@ -3332,7 +3324,7 @@ Expected: `--- PASS: TestSniHandlersSaveReloadAndRefuse`、`--- PASS: TestSniHan
 
 - [ ] **Step 6: 装配进 app**
 
-`app/app.go` 四处：
+`app/app.go` 三处：
 
 (a) 结构体字段，`frpManager` 之后：
 
@@ -3340,23 +3332,19 @@ Expected: `--- PASS: TestSniHandlersSaveReloadAndRefuse`、`--- PASS: TestSniHan
 	sniService    *service.SniService
 ```
 
-(b) `Init()`，`a.frpService = service.NewFrpService()` 之后：
+(b) `Start()`，StartCore 的 if/else 块之后、FRP 恢复之前：
 
 ```go
-	// SNI 路由由 sui 托管的 nginx 子进程提供（见 service/sni.go）
+	// nginx 在核心之后起来：它转发的就是核心的入站。实例在每次 Start 新建，不放
+	// Init：RestartApp 是 Stop 之后再 Start（app.go），不会重跑 Init，而上一个实例
+	// 已被 Shutdown 关闭——复用它，nginx 就再也起不来，保存也只会答 "panel is stopping"。
 	a.sniService = service.NewSniService()
+	go a.sniService.Bootstrap()
 ```
 
-(c) `Start()`，StartCore 的 if/else 块之后、FRP 恢复之前：
+这一条对应 `TestSniAfterShutdownNothingStarts` 的后半段（Task 6）：关停后的旧实例不能拉起 nginx，**同一个 state 上的新实例可以**。API 侧的实例（`apiHandler.go` 里的 `*service.NewSniService()`）与这里的实例共享 `globalSniState`，所以 RestartApp 之后页面上的保存/重载立即恢复可用，不需要重启进程。
 
-```go
-	// nginx 在核心之后起来：它转发的就是核心的入站。
-	if a.sniService != nil {
-		go a.sniService.Bootstrap()
-	}
-```
-
-(d) `Stop()`，`a.cronJob.Stop()` 之前：
+(c) `Stop()`，`a.cronJob.Stop()` 之前：
 
 ```go
 	// nginx 先于核心停止：它接进来的连接不该被转给一个正在退出的核心。
@@ -3364,6 +3352,8 @@ Expected: `--- PASS: TestSniHandlersSaveReloadAndRefuse`、`--- PASS: TestSniHan
 		a.sniService.Shutdown()
 	}
 ```
+
+`Stop()` 的 nil 判断留着：`Start()` 在走到 (b) 之前失败时 `Stop()` 也会被调用。spec §9 把它写在 `cronJob.Stop()` 之后；两者都在 webServer 停下之后，效果相同，这里按「nginx 先于核心」放在前面。
 
 Run: `gofmt -l api/ app/; go vet ./api/ ./app/ && go build ./...`
 Expected: 无输出。
@@ -3496,6 +3486,8 @@ EOF
 
 本任务所有命令在 `frontend/`（子模块）下执行。页面不依赖 `Data()`：它的数据来自专用接口 `api/sni/*`，自己轮询状态。模式沿用现有页面：弹窗用 Options API（同 `Token.vue`），页面用 `<script setup>`（同 `Tls.vue`），表格用 `v-data-table`（同 `Basics.vue`）。
 
+spec §11 里有三样 v1 刻意不做、留到下一版：状态卡片上的「监听 :{端口}」（监听端口在设置面板里已有）、配置弹窗的复制按钮及 `sni.copy`/`sni.copied` 两条文案。不是遗漏。
+
 - [ ] **Step 1: 加 i18n 文案（6 个文件，各两处）**
 
 每个语言文件改两处。第一处，`pages` 块里 `    tls: "…",` 那行（**en/zhcn/zhtw/ru/vi/fa 都是第 65 行**）之后加 `    sni: "<译文>",`：
@@ -3509,7 +3501,7 @@ EOF
 | vi | `    sni: "Tuyến SNI",` |
 | fa | `    sni: "مسیرهای SNI",` |
 
-第二处，文件末尾的 `stats` 块收尾 `  },` 之后、最后一行 `}` 之前（ru 文件 `}` 后面还有 4 个空行，照样在 `}` 之前插）追加 `sni` 块。en：
+第二处，文件末尾最后一个顶层块的收尾之后、最后一行 `}` 之前追加 `sni` 块。收尾行各文件不同：en/zhcn/zhtw/ru/vi 是 `  },`（en 是 `date` 块，其余是 `stats` 块）；**fa 是 `  }`，没有逗号——先把它补成 `  },` 再插**（fa 的 `sni` 块末尾的 `  },` 留着也无妨，对象字面量允许尾逗号）。ru 文件 `}` 后面还有 4 个空行，照样在 `}` 之前插。en：
 
 ```ts
   sni: {
