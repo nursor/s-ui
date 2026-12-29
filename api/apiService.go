@@ -30,6 +30,7 @@ type ApiService struct {
 	service.StatsService
 	service.ServerService
 	service.FrpService
+	service.SniService
 	service.UpdateService
 }
 

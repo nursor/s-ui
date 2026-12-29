@@ -26,6 +26,7 @@ type APP struct {
 	core          *core.Core
 	frpService    *service.FrpService
 	frpManager    *frp.FrpManager
+	sniService    *service.SniService
 }
 
 func NewApp() *APP {
@@ -104,6 +105,12 @@ func (a *APP) Start() error {
 		}
 	}
 
+	// nginx 在核心之后起来：它转发的就是核心的入站。实例在每次 Start 新建，不放
+	// Init：RestartApp 是 Stop 之后再 Start（app.go），不会重跑 Init，而上一个实例
+	// 已被 Shutdown 关闭——复用它，nginx 就再也起不来，保存也只会答 "panel is stopping"。
+	a.sniService = service.NewSniService()
+	go a.sniService.Bootstrap()
+
 	// 恢复重启前处于运行状态的 FRP 服务器（开机自启）。
 	// 恢复过程可能涉及二进制下载，故异步执行，不阻塞应用启动。
 	if a.frpService != nil {
@@ -121,6 +128,11 @@ func (a *APP) Stop() {
 	err = a.webServer.Stop()
 	if err != nil {
 		logger.Warning("stop Web Server err:", err)
+	}
+	// nginx 先于核心停止：它接进来的连接不该被转给一个正在退出的核心。放在两个
+	// 服务器之后，是为了让在途的 /sni 请求先跑完。
+	if a.sniService != nil {
+		a.sniService.Shutdown()
 	}
 	// Not before the servers: each of them can wait 30s for a request that is
 	// still in progress, and clients go on using the core meanwhile, so the

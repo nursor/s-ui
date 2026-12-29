@@ -20,6 +20,7 @@ func NewAPIHandler(g *gin.RouterGroup, a2 *APIv2Handler) {
 		apiv2: a2,
 		ApiService: ApiService{
 			FrpService: *service.NewFrpService(),
+			SniService: *service.NewSniService(),
 		},
 	}
 	a.initRouter(g)
@@ -57,6 +58,30 @@ func (a *APIHandler) initRouter(g *gin.RouterGroup) {
 		})
 		frp.POST("/restart", func(c *gin.Context) {
 			a.ApiService.RestartFrpServer(c, GetLoginUser(c))
+		})
+	}
+
+	// SNI 路由组（专用路由，同样必须在通用路由之前）
+	sni := g.Group("/sni")
+	{
+		// GET 路由
+		sni.GET("/routes", a.ApiService.GetSniRoutes)
+		sni.GET("/settings", a.ApiService.GetSniSettings)
+		sni.GET("/status", a.ApiService.GetSniStatus)
+		sni.GET("/config", a.ApiService.GetSniConfig)
+
+		// POST 路由
+		sni.POST("/save", func(c *gin.Context) {
+			a.ApiService.SaveSniRoute(c, GetLoginUser(c))
+		})
+		sni.POST("/settings", func(c *gin.Context) {
+			a.ApiService.SaveSniSettings(c, GetLoginUser(c))
+		})
+		sni.POST("/reload", func(c *gin.Context) {
+			a.ApiService.ReloadSni(c, GetLoginUser(c))
+		})
+		sni.POST("/restart", func(c *gin.Context) {
+			a.ApiService.RestartSni(c, GetLoginUser(c))
 		})
 	}
 
