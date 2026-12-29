@@ -1,6 +1,6 @@
 # SNI 路由管理：面板可编辑 + 热重载
 
-> 状态：设计已与需求方逐节确认；v2 按 spec 审查修订（停止信号、Manager 锁交接、启停竞态、宿主机路径、前端通知与请求编码）
+> 状态：设计已与需求方逐节确认；v3 通过 spec 审查（三轮：停止信号、Manager 锁交接与进程组清理、ErrStopping/代际校验、启停竞态、宿主机路径、前端通知与请求编码、Windows 桩），审查后按非阻塞建议做了最后润色
 > 日期：2026-12-29
 > 分支：`feat/liang`（nursor/s-ui，alireza0/s-ui 的 fork）
 
@@ -174,7 +174,7 @@ func (m *Manager) Status() Status  // 见 §10
   - `setProcessGroup(cmd)`（`Setpgid: true`，nginx 自成进程组，`pgid = pid`）。
   - `cmd.Cancel` = **`SIGTERM`**（nginx 快速关闭：master 立即向所有 worker 转发 TERM、断开全部会话并退出；实测 ~0.5s）。**不用 SIGQUIT**——那是优雅关闭，会等活跃 stream 会话（受 `proxy_timeout 300s` 保护）结束，5s 后 Go 只 SIGKILL master，worker 被重挂到 PID 1 继续占着 :443。
   - `cmd.WaitDelay = 5s`；`cmd.Stdout/Stderr` → `out`。
-  - `cmd.Start()` 成功后记 `pid/pgid/startedAt/running=true`，创建 `done`，启动 Wait 协程。
+  - `cmd.Start()` 失败 → `cancel()`（避免 `go vet lostcancel`）后返回错误；成功后记 `pid/pgid/startedAt/running=true`、`lastExitError=""`（重启后状态卡不残留上一次崩溃的 🔴），创建 `done`，启动 Wait 协程。
 - **Wait 协程**：`err := cmd.Wait()` → 持锁：`running=false`，按规则写 `lastExitError`（见下）→ 解锁 → `close(done)`。
 - **`lastExitError` 规则**（Go 1.27：`Cancel` 调用后即使子进程 `exit 0`，`Wait` 也返回 `context.Canceled`；必须区分）：
   - `stopping==true`（本进程发起）：正常退出 → `lastExitError=""`；若 `err` 为 `*exec.ExitError` 且 `WaitStatus.Signaled()==true && Signal()==SIGKILL`（实测 `signal: killed`）或 `errors.Is(err, exec.ErrWaitDelay)` → `"nginx 5s 内未退出，已强制结束"`；其余 → `""`。
@@ -182,10 +182,11 @@ func (m *Manager) Status() Status  // 见 §10
 - **Reload**（持锁）：`stopping==true` → `ErrStopping`；`!running` → 返回 `ErrNotRunning`（调用方改走 Start）；`reloadSignal(pid)`（`SIGHUP`）返回 ESRCH → 同样返回 `ErrNotRunning`；成功记 `lastReloadAt`。
 - **Stop**：
   1. 持锁：`!running` → 解锁返回 nil；`stopping=true`；`cancel()`（→ `Cancel` 发 SIGTERM）；记下 `done₀`、`pgid`；**解锁**。
-  2. `select { case <-done₀: case <-time.After(7s): }`——正常路径 nginx 快速关闭 ~0.5s 内 `done₀` 闭合；master 不响应 TERM 时 `WaitDelay` 5s 让 Go 对 **master** 发 SIGKILL、`Wait()` 返回、`done₀` ~5s 闭合；7s 只是防御上界。
+  2. `select { case <-done₀: case <-time.After(7s): signalGroup(cmd, pgid, SIGKILL); <-done₀ }`——正常路径 nginx 快速关闭 ~0.5s 内 `done₀` 闭合；master 不响应 TERM 时 `WaitDelay` 5s 让 Go 对 **master** 发 SIGKILL、`Wait()` 返回、`done₀` ~5s 闭合；7s 分支只是防御上界（实际不可达），走到时组杀后仍等 `done₀` 闭合，保证步骤 4 清理时 Wait 协程已结束。
   3. **所有路径无条件** `signalGroup(cmd, pgid, SIGKILL)`（忽略 ESRCH）：Go 的 WaitDelay 只杀 master，worker 是它的子进程、同属 `pgid`，master 被 SIGKILL 后会存活（实测仍占 :443），这里统一清掉；正常路径进程组已空，杀的是空组。`pgid == master pid`，此时 master 已被 `Wait` 回收，理论上存在 pid 复用竞态——Linux 顺序分配 pid，窗口为微秒级，接受并注明。
   4. 持锁：`if m.done == done₀` 才清理 `cmd/ctx/cancel/done/running/pid/pgid/startedAt/stopping`（代际校验，防御性）；解锁。
   - 持锁段从不等待 `done₀`，Wait 协程取锁时 Stop 必然已解锁——无死锁；`Status()`/`Running()` 只被短持锁段阻塞，10s 轮询不会卡住。`stopping` 从步骤 1 到步骤 4 为 true，期间 `Start()`/`Reload()` 返回 `ErrStopping`，不会出现「Wait 协程已置 `running=false`、Stop 尚未收尾、新 `Start()` 的记账被步骤 4 清空」的交错。
+  - Manager 层允许 `Stop()` 重入：两个并发 `Stop()` 要么共同等 `done₀`（只有先到者通过代际校验做清理），要么后到者见 `!running` 直接返回 nil（此刻前者的进程组清理可能尚未执行，微秒级窗口）。`SniService` 用 `applyMu` 串行化后不会出现并发 `Stop()`；此语义只作为注释写明。
 - **日志落点**：模板里 `error_log stderr warn;`（stream 级）+ `nginx-main.conf` 顶层 `error_log stderr warn;`（main 级，覆盖启动期 bind/open 失败）→ 全部进 `out`、面板可见、`docker logs` 可见；`access_log /var/log/nginx/stream_access.log`（保持现状，不刷屏）。非 root 启动时 stderr 第一行会是 `[alert] could not open error log file … /var/lib/nginx/logs/error.log`（nginx 探测编译期默认路径），无害；容器内以 root 运行不出现。
 - **平台**：`setProcessGroup`/`signalGroup`/`reloadSignal` 在 `proc_unix.go` 实现；`proc_windows.go` 为桩（`setProcessGroup` 无操作、`signalGroup(cmd, pgid, sig)` 在 `cmd.ProcessState == nil` 时 `cmd.Process.Kill()` 否则无操作、`reloadSignal` 返回 `errors.New("unsupported on windows")`）。Windows 运行时 `Process.Signal(SIGTERM)` 返回 not supported，`Wait` 返回 Cancel 的错误 → 按上述规则 `lastExitError=""`，行为可接受（Windows 本就不带 nginx，仅保证 `GOOS=windows` 编译通过；`syscall.Kill`/`Setpgid` 在 Windows 不存在，故隔离）。
 
@@ -249,7 +250,7 @@ stream {
 
 ## 8. Apply 流程（`SniService.Apply() (ApplyResult, error)`）
 
-`SniService` 持一把 `applyMu sync.Mutex` 串行化 `Apply()`、`Restart()` 与 `Shutdown()`（`manager.Stop()` 只在这两处、且在锁内调用，没有其他并发 Stop 来源），以及 `stopped bool`。返回 `ApplyResult{Applied bool, Warnings []string, NginxError string}` 与 `error`；`error` 只在**不可恢复**（DB 读失败）时非空，其余通过 `NginxError` 表达。**Apply 幂等**（重复执行无害），**不写审计**（审计由 API 处理器负责，见 §10）。
+`SniService` 持一把 `applyMu sync.Mutex` 串行化 `Apply()`、`Restart()` 与 `Shutdown()`，并持锁到底——`manager.Stop()` 只在 `Restart()`、`Shutdown()` 和 `Apply()` 步骤 4 这三处、且都在锁内调用，没有其他并发 Stop 来源。另有 `stopped bool` 与 `closed bool`。返回 `ApplyResult{Applied bool, Warnings []string, NginxError string}` 与 `error`；`error` 只在**不可恢复**（DB 读失败）时非空，此时 `NginxError = err.Error()`（保证前端总有可提示的文本），其余情况只通过 `NginxError` 表达。**Apply 幂等**（重复执行无害），**不写审计**（审计由 API 处理器负责，见 §10）。
 
 1. 持 `applyMu`；`stopped==true` → `Applied=false`，`NginxError="panel is stopping"`，返回。
 2. 读启用路由 + 设置 → `Render()`。单条路由硬校验失败（只可能来自直接改库）→ **跳过并追加 warning** `"跳过无效路由 #<id> (<sn>): <reason>"`，不阻断。
@@ -268,7 +269,7 @@ stream {
 ## 9. 生命周期
 
 **启动**（`app.go` `Start()` 末尾）：`go a.sniService.Bootstrap()`——
-1. 持 `applyMu` 置 `stopped=false`（SIGHUP 重启路径 `Stop()`→`Start()` 后允许再次 Apply）；解锁。
+1. 持 `applyMu`：`closed==true` → 解锁并直接返回（本实例已被 `Shutdown()` 关闭：协程尚未被调度就收到 SIGHUP 的调度级窗口；`RestartApp()` 走 `Stop()`→`Init()`→`Start()`，`Init()` 新建 `SniService` 实例并共享 `globalNginxManager`，旧实例不得再拉起 nginx）；否则置 `stopped=false`（允许再次 Apply）；解锁。
 2. `getSniSeeded()==false`：逐条 `FirstOrCreate`（按 `ServerName`）插入播种行（`enable=true`，`remark="migrated from static nginx.conf"`），任何一条出错只记日志；**无论成败** `markSniSeeded()`，避免半批插入后永久缺一条且每次启动重试。
 
    | ServerName | Target |
@@ -280,7 +281,7 @@ stream {
    导入 **SNI 功能之前**的备份会重新播种这 3 条（`importDB` 整文件替换 + AutoMigrate 建空表 + `sniSeeded` 缺省 false），属预期行为，文档注明。
 3. `Apply()`。任何错误只记日志 + 存入状态，**绝不阻塞面板启动**。不写审计。
 
-**停止**（`app.go` `Stop()`，紧接 `a.cronJob.Stop()` 之后、`a.configService.StopCore()` 之前）：`a.sniService.Shutdown()`——持 `applyMu` 置 `stopped=true`，解锁，`manager.Stop()`。效果：先断流量再停入站（避免 nginx 把连接转到已关闭的端口）；位置在 `webServer.Stop()` 之后，面板排空在途请求期间 SNI 页仍可重载，且 `stopped` 标志保证 Bootstrap/在途 Apply 不会在 `Shutdown` 之后再拉起 nginx（孤儿占 :443）。
+**停止**（`app.go` `Stop()`，紧接 `a.cronJob.Stop()` 之后、`a.configService.StopCore()` 之前）：`a.sniService.Shutdown()`——持 `applyMu` 置 `stopped=true`、`closed=true`，`manager.Stop()`，解锁（持锁到 `Stop()` 返回；`app.Stop()` 同步执行，Manager 不会回调 SniService，无死锁）。效果：先断流量再停入站（避免 nginx 把连接转到已关闭的端口）；位置在 `webServer.Stop()` 之后，面板排空在途请求期间 SNI 页仍可重载，且 `stopped` 标志保证 Bootstrap/在途 Apply 不会在 `Shutdown` 之后再拉起 nginx（孤儿占 :443）。
 
 **容器退出**：`sui` 是 PID 1（`exec ./sui`），收到 SIGTERM → `Stop()` → nginx 快速关闭 → sui 退出。空闲或有活跃会话皆 ~0.5s（SIGTERM）；master 不响应时 `WaitDelay` 5s 杀 master、随后进程组 SIGKILL 清残留，Stop 上界 7s，在 docker 默认 10s 宽限内。
 
@@ -337,7 +338,7 @@ type Status struct {
 **语义细节**
 
 - **成功响应 `Msg.Msg` 为空**（`jsonObj(c, obj, nil)`）：`HttpUtils._handleMsg` 遇到 `success && msg` 会自动弹 `actions.<msg>`，SNI 的所有提示由页面自己用 notivue 展示（§11）。失败响应 `Msg.Msg` 为错误文本，`HttpUtils` 自动 `push.error`。
-- `SaveSniRoute`：`new`/`edit` 先硬校验（含查重），写 DB，写审计，再 `Apply()`；软校验 warnings 进 `ApplyResult.Warnings`。`del` 直接删（不存在返回错误），写审计，再 `Apply()`。**`Success=true` 即使 `NginxError` 非空**（DB 已保存；nginx 问题通过 `Obj.nginxError` 呈现）；只有 DB/校验失败才 `Success=false`。
+- `SaveSniRoute`：`new`/`edit` 先硬校验（含查重），写 DB，写审计，再 `Apply()`；软校验 warnings 进 `ApplyResult.Warnings`。`del` 直接删（不存在返回错误），写审计，再 `Apply()`。**`Success=true` 即使 `NginxError` 非空**（DB 已保存；nginx 问题——含 `Apply()` 的 DB 读失败——通过 `Obj.nginxError` 呈现）；只有路由本身的 DB 写/校验失败才 `Success=false`。
 - `SaveSniSettings`：`SetSniSettings` 硬校验并保存，写审计，再 `Apply()`；软校验（端口被入站占用）warnings 进结果。
 - `ReloadSni`：`Apply()`；`RestartSni`：`SniService.Restart()`（§8）。两者响应直接构造 `Msg{Success: result.Applied, Msg: result.NginxError, Obj: result}` 并 `c.JSON`——**不走** `jsonMsg`/`jsonMsgObj`（`err==nil` 时 `jsonMsg` 会给出 `Success=true`，`errors.New("")` 会拼出 `"<nginxError>: "`）。失败时 `HttpUtils` 自动 `push.error(NginxError)`，页面不再额外提示。
 - 不可用时：`/reload`、`/restart` 返回 `Success=false, msg=reason`；`/save`、`/settings` 仍写 DB（`Applied=false`）。
@@ -427,7 +428,7 @@ fa/vi/zhtw/ru 给出对应译文。实施后跑 `npm run build`（`vue-tsc` 必�
 | | 跳过无效路由：直接改库塞一条非法 Target → Apply 成功且 warnings 含「跳过无效路由」 |
 | | CRUD：new/edit/del + 查重 + 处理器层写入 `Changes` |
 | | 播种：空表 + `sniSeeded=false` → 3 行；再跑不变；表非空 → 不插入但 `sniSeeded=true`；某条插入失败 → 仍 `sniSeeded=true` |
-| `nginx/manager_test.go`（`//go:build !windows`，用到 `syscall.Kill`） | 假 nginx 脚本两种形态——A（优雅）：`trap 'exit 0' TERM; echo started; sleep 30 & wait`（前台 `sleep` 不会响应 trap，`sleep & wait` 才能测优雅路径）；B（顽固）：`trap '' TERM; echo started; sleep 30 & wait`。用例：Start 后 `Running=true`、`pid>0`、`LastOutput` 含 `started`；Reload 返回 nil；**形态 A** Stop ≤1s 返回、`Running=false`、`syscall.Kill(pid, 0)` 报 ESRCH、`lastExitError==""`（正常停止不得记为异常）、`kill(-pgid, 0)` 报 ESRCH（后台 `sleep` 已被清理）；**形态 B** Stop 耗时 ≈ WaitDelay（断言 4.5–7s）、`lastExitError` 含「已强制结束」、进程组内无存活进程；脚本自行 `exit 3` → `lastExitError` 含 `exit status 3`；Stop 进行中并发 `Status()` 立即返回不阻塞；`stopping` 期间调用 `Start()` 返回 `ErrStopping` |
+| `nginx/manager_test.go`（`//go:build !windows`，用到 `syscall.Kill`） | 假 nginx 脚本两种形态——A（优雅）：`trap 'exit 0' TERM; echo started; sleep 30 & wait`（前台 `sleep` 不会响应 trap，`sleep & wait` 才能测优雅路径）；B（顽固）：`trap '' TERM; echo started; sleep 30 & wait`。用例：Start 后 `Running=true`、`pid>0`、`LastOutput` 含 `started`；Reload 返回 nil；**形态 A** Stop ≤1s 返回、`Running=false`、`syscall.Kill(pid, 0)` 报 ESRCH、`lastExitError==""`（正常停止不得记为异常）、进程组为空（`kill(-pgid, 0)` 报 ESRCH；被重挂到 PID 1 的后台 `sleep` 先成僵尸、约 20ms 后才被回收，**用 ≤1s 轮询断言**，不能立即断言）；**形态 B** Stop 耗时 ≈ WaitDelay（断言 4.5–7s）、`lastExitError` 含「已强制结束」、进程组为空（同样轮询 ≤1s）；脚本自行 `exit 3` → `lastExitError` 含 `exit status 3`；Stop 进行中并发 `Status()` 立即返回不阻塞；`stopping` 期间调用 `Start()` 返回 `ErrStopping` |
 
 **前端**：`npm run build`（`vue-tsc` 类型检查通过）、`npm run lint`。
 
