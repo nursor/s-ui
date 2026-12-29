@@ -144,7 +144,7 @@ func validateRoute(tx *gorm.DB, route *model.SniRoute, listenPort int) ([]string
 	if err != nil {
 		return nil, err
 	}
-	var warnings []string
+	warnings := []string{}
 	if port, loop := loopbackPort(target); loop {
 		if port == listenPort {
 			return nil, fmt.Errorf("target %s points back at the listen port %d", target, listenPort)
