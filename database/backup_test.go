@@ -41,6 +41,8 @@ func seedEveryTable(t *testing.T) {
 		&model.FrpServer{Name: "frps-1", Type: "server", Enable: true, Port: 7000, Config: json.RawMessage(`{}`)},
 		&model.FrpProxy{ServerId: 1, Name: "frpc-1", Type: "tcp", LocalPort: 8080, RemotePort: 8080, Options: json.RawMessage(`{}`)},
 		&model.FrpLog{ServerId: 1, Level: "info", Message: "started"},
+		// SNI 路由表(本 fork 新增)
+		&model.SniRoute{Enable: true, ServerName: "www.bing.com", Target: "127.0.0.1:35004", Remark: "seeded"},
 	}
 	for _, row := range rows {
 		if err := db.Create(row).Error; err != nil {

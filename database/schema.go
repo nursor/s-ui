@@ -45,6 +45,8 @@ func schema() []table {
 		{"sui_frp_servers", &model.FrpServer{}, copyRows[model.FrpServer]},
 		{"sui_frp_proxies", &model.FrpProxy{}, copyRows[model.FrpProxy]},
 		{"sui_frp_logs", &model.FrpLog{}, copyRows[model.FrpLog]},
+		// SNI 路由表(本 fork 新增,配置数据,随备份迁移)
+		{"sui_sni_routes", &model.SniRoute{}, copyRows[model.SniRoute]},
 	}
 }
 
