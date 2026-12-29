@@ -1312,8 +1312,13 @@ func TestSniSettingsDefaultsAndProtection(t *testing.T) {
 			t.Errorf("%s is not protected from the settings form", key)
 		}
 	}
-	if err := s.Save(db, mustJSON(t, map[string]string{"sniListenPort": "8443"})); err == nil {
-		t.Error("the settings form accepted sniListenPort")
+	// Save skips protected keys silently (setting_protected_test.go), so a
+	// post from the settings form is accepted -- and changes nothing.
+	if err := s.Save(db, mustJSON(t, map[string]string{"sniListenPort": "8443"})); err != nil {
+		t.Fatalf("Save refused a protected key instead of skipping it: %v", err)
+	}
+	if v, err := s.GetSniListenPort(); err != nil || v != 443 {
+		t.Errorf("the settings form changed sniListenPort: GetSniListenPort = %d, %v; want 443", v, err)
 	}
 	if v, err := s.GetSniEnabled(); err != nil || !v {
 		t.Errorf("GetSniEnabled = %v, %v; want true", v, err)
@@ -2071,7 +2076,7 @@ func TestSniApplyStartsReloadsAndKeepsTheRunningConfig(t *testing.T) {
 		t.Fatalf("Apply = %+v, %v", result, err)
 	}
 	st, err := s.Status()
-	if err != nil || !st.Running || st.Pid == 0 || st.Enabled || st.ListenPort != 443 || st.LastAppliedAt == 0 || st.LastOutput == nil {
+	if err != nil || !st.Running || st.Pid == 0 || !st.Enabled || st.ListenPort != 443 || st.LastAppliedAt == 0 || st.LastOutput == nil {
 		t.Fatalf("Status = %+v, %v", st, err)
 	}
 	pid := st.Pid
@@ -2558,6 +2563,7 @@ import (
 
 	"github.com/alireza0/s-ui/database"
 	"github.com/alireza0/s-ui/database/model"
+	"github.com/alireza0/s-ui/internal/testnginx"
 )
 
 // changes lists the SNI audit rows in the order they were written.
@@ -2692,6 +2698,45 @@ func TestSniSaveSettingsWarnsAboutInboundOnThePort(t *testing.T) {
 	}
 }
 
+// nginx refusing the config is not a failed save: the row (or the setting)
+// stays, the error is nil, and nginx's message travels in NginxError for the
+// page to show.
+func TestSniSaveKeepsTheWriteWhenNginxRejectsTheConfig(t *testing.T) {
+	s, dir := sniService(t)
+	testnginx.Reject(t, dir)
+
+	result, err := s.SaveRoute("admin", "new", mustJSON(t, model.SniRoute{Enable: true, ServerName: "test.bing.com", Target: "127.0.0.1:35009"}))
+	if err != nil || result.Applied || !strings.Contains(result.NginxError, "nginx -t") {
+		t.Errorf("SaveRoute with nginx refusing = %+v, %v", result, err)
+	}
+	result, err = s.SaveSettings("admin", SniSettings{Enabled: true, ListenPort: 8443})
+	if err != nil || result.Applied || !strings.Contains(result.NginxError, "nginx -t") {
+		t.Errorf("SaveSettings with nginx refusing = %+v, %v", result, err)
+	}
+	routes, err := s.Routes()
+	if err != nil || len(routes) != 1 || routes[0].ServerName != "test.bing.com" {
+		t.Fatalf("the row was not kept: %v, %v", routes, err)
+	}
+	if port, err := s.GetSniListenPort(); err != nil || port != 8443 {
+		t.Errorf("the setting was not kept: listen port = %d, %v", port, err)
+	}
+	if rows := changes(t); len(rows) != 2 {
+		t.Errorf("audit rows = %+v", rows)
+	}
+	if s.manager.Running() {
+		t.Error("nginx was started although -t failed")
+	}
+
+	// Once nginx accepts again, the same row applies.
+	testnginx.Accept(t, dir)
+	saved := routes[0]
+	saved.Target = "127.0.0.1:35010"
+	result, err = s.SaveRoute("admin", "edit", mustJSON(t, saved))
+	if err != nil || !result.Applied || result.NginxError != "" {
+		t.Errorf("SaveRoute after nginx accepts again = %+v, %v", result, err)
+	}
+}
+
 func TestSniRecordChange(t *testing.T) {
 	s, _ := sniService(t)
 	if err := s.RecordChange("admin", "reload", nil); err != nil {
@@ -2739,6 +2784,10 @@ import (
 // with its audit row, then Apply. The row is validated hard inside the
 // transaction and soft on the way out: a warning does not stop the save, an
 // error does and nothing is written.
+//
+// The error is for the write only. Once the row is committed a nginx
+// problem is reported in NginxError with a nil error -- the save happened,
+// and the page shows the nginx message next to the row it saved.
 func (s *SniService) SaveRoute(actor, action string, data json.RawMessage) (ApplyResult, error) {
 	listenPort, err := s.GetSniListenPort()
 	if err != nil {
@@ -2808,13 +2857,17 @@ func (s *SniService) SaveRoute(actor, action string, data json.RawMessage) (Appl
 		return ApplyResult{}, err
 	}
 	result, err := s.Apply()
+	if err != nil && result.NginxError == "" {
+		result.NginxError = err.Error()
+	}
 	result.Warnings = append(warnings, result.Warnings...)
-	return result, err
+	return result, nil
 }
 
 // SaveSettings stores the listen settings and applies them. The operator is
 // warned, not stopped, when the listen port is one the core's inbounds
-// already use: nginx would fail to bind, and the status card says so.
+// already use: nginx would fail to bind, and the status card says so. As in
+// SaveRoute, the error is for the write; nginx's answer is in NginxError.
 func (s *SniService) SaveSettings(actor string, settings SniSettings) (ApplyResult, error) {
 	if err := s.SetSniSettings(settings.Enabled, settings.ListenPort, settings.DefaultTarget, settings.ProxyProtocol); err != nil {
 		return ApplyResult{}, err
@@ -2830,8 +2883,11 @@ func (s *SniService) SaveSettings(actor string, settings SniSettings) (ApplyResu
 		return ApplyResult{}, err
 	}
 	result, err := s.Apply()
+	if err != nil && result.NginxError == "" {
+		result.NginxError = err.Error()
+	}
 	result.Warnings = append(warnings, result.Warnings...)
-	return result, err
+	return result, nil
 }
 
 // RecordChange writes an audit row for an action that changed no table: a
@@ -2853,7 +2909,7 @@ func (s *SniService) RecordChange(actor, action string, obj any) error {
 - [ ] **Step 4: 跑测试确认通过**
 
 Run: `. ./build-tags.sh && go test -tags "$(tags_for test)" -ldflags "$(ldflags_for test)" ./service/ -run 'Sni' -v`
-Expected: Task 5–7 共 13 个 `--- PASS`。
+Expected: Task 5–7 共 14 个 `--- PASS`。
 
 - [ ] **Step 5: 提交**
 
@@ -2901,11 +2957,11 @@ import (
 )
 
 // sniApi gives an ApiService whose SNI service runs a fake nginx, on a
-// fresh database. The other services are zero values: the SNI handlers
-// never reach them.
-func sniApi(t *testing.T) *ApiService {
+// fresh database, plus the fake's directory (testnginx.Reject/Accept). The
+// other services are zero values: the SNI handlers never reach them.
+func sniApi(t *testing.T) (*ApiService, string) {
 	t.Helper()
-	testnginx.Install(t, testnginx.Foreground)
+	dir := testnginx.Install(t, testnginx.Foreground)
 	if err := database.InitDB(filepath.Join(t.TempDir(), "test.db")); err != nil {
 		t.Fatal(err)
 	}
@@ -2918,7 +2974,7 @@ func sniApi(t *testing.T) *ApiService {
 	})
 	svc := service.NewSniServiceWithManager(nginx.NewManager())
 	t.Cleanup(svc.Shutdown)
-	return &ApiService{SniService: *svc}
+	return &ApiService{SniService: *svc}, dir
 }
 
 // sniCall runs one SNI handler as the router would and decodes the reply.
@@ -2970,7 +3026,7 @@ func replyObj(t *testing.T, m Msg) map[string]any {
 }
 
 func TestSniHandlersSaveReloadAndRefuse(t *testing.T) {
-	a := sniApi(t)
+	a, _ := sniApi(t)
 
 	m := sniCall(t, a, "GET", "/sni/routes", nil)
 	if !m.Success || len(m.Obj.([]any)) != 0 {
@@ -3034,6 +3090,35 @@ func TestSniHandlersSaveReloadAndRefuse(t *testing.T) {
 	sort.Strings(actions)
 	if got := strings.Join(actions, ","); got != "new,reload,restart,settings" {
 		t.Errorf("audit actions = %s", got)
+	}
+}
+
+// A nginx refusal after a committed write is success with nginx's message in
+// the object -- not "保存失败" for a row that was saved (spec §10). The page
+// shows nginxError itself; msg stays empty so HttpUtils adds nothing.
+func TestSniHandlersReportANginxRefusalWithoutFailingTheSave(t *testing.T) {
+	a, dir := sniApi(t)
+	testnginx.Reject(t, dir)
+
+	m := sniCall(t, a, "POST", "/sni/save", url.Values{
+		"action": {"new"},
+		"data":   {`{"enable":true,"serverName":"test.bing.com","target":"127.0.0.1:35009"}`},
+	})
+	o := replyObj(t, m)
+	nginxErr, _ := o["nginxError"].(string)
+	if !m.Success || m.Msg != "" || o["applied"] != false || !strings.Contains(nginxErr, "nginx -t") {
+		t.Errorf("save with nginx refusing = %+v", m)
+	}
+	m = sniCall(t, a, "POST", "/sni/settings", url.Values{
+		"enabled": {"true"}, "listenPort": {"8443"}, "defaultTarget": {""}, "proxyProtocol": {"false"},
+	})
+	o = replyObj(t, m)
+	nginxErr, _ = o["nginxError"].(string)
+	if !m.Success || m.Msg != "" || o["applied"] != false || !strings.Contains(nginxErr, "nginx -t") {
+		t.Errorf("settings with nginx refusing = %+v", m)
+	}
+	if routes, err := a.SniService.Routes(); err != nil || len(routes) != 1 {
+		t.Errorf("routes = %v, %v", routes, err)
 	}
 }
 
@@ -3120,7 +3205,9 @@ func (a *ApiService) GetSniConfig(c *gin.Context) {
 	jsonObj(c, map[string]any{"config": conf, "warnings": append([]string{}, warnings...)}, nil)
 }
 
-// SaveSniRoute 新增/编辑/删除一条路由，并热重载 nginx
+// SaveSniRoute 新增/编辑/删除一条路由，并热重载 nginx。
+// err 只在写库/校验失败时出现；nginx 的拒绝在 result.NginxError 里，
+// 回复仍是 success——行已经保存了。
 func (a *ApiService) SaveSniRoute(c *gin.Context, loginUser string) {
 	action := c.Request.FormValue("action")
 	data := c.Request.FormValue("data")
@@ -3241,7 +3328,7 @@ frp 组的 `}` 与 `// 通用路由` 之间加：
 - [ ] **Step 5: 跑测试确认通过**
 
 Run: `. ./build-tags.sh && go test -tags "$(tags_for test)" -ldflags "$(ldflags_for test)" ./api/ -run 'Sni' -v`
-Expected: `--- PASS: TestSniHandlersSaveReloadAndRefuse`、`--- PASS: TestSniGroupIsWiredOnThePanelRouter`。
+Expected: `--- PASS: TestSniHandlersSaveReloadAndRefuse`、`--- PASS: TestSniHandlersReportANginxRefusalWithoutFailingTheSave`、`--- PASS: TestSniGroupIsWiredOnThePanelRouter`。
 
 - [ ] **Step 6: 装配进 app**
 
@@ -3772,6 +3859,7 @@ const open = async () => {
     return { success: false, msg: 'unexpected ' + url, obj: null as never }
   })
   vi.mocked(HttpUtils.post).mockReset()
+  vi.mocked(push.error).mockReset()
   vi.mocked(push.success).mockReset()
   vi.mocked(push.warning).mockReset()
   const page = mount(SniRoutes, { global: { plugins: [createVuetify({ components, directives }), i18n] } })
@@ -3818,6 +3906,20 @@ describe('the SNI routes page', () => {
     expect(push.success).not.toHaveBeenCalled()
     // working is cleared on failure too: the next action must not be blocked
     expect(button(page, 'Reload').attributes('disabled')).toBeUndefined()
+    page.unmount()
+  })
+
+  it("reports nginx's refusal on a row that was saved", async () => {
+    const page = await open()
+    // The row is committed, so success is true; nginx's message rides in the
+    // object (a failed reload is the other shape: success:false, tested above).
+    vi.mocked(HttpUtils.post).mockResolvedValue(ok({ ...applied, applied: false, nginxError: 'nginx -t: invalid' }))
+    page.findAllComponents({ name: 'VSwitch' }).find(c => c.classes().includes('enable-switch'))!.vm.$emit('update:modelValue', false)
+    await flushPromises()
+    expect(HttpUtils.post).toHaveBeenCalledWith('api/sni/save', { action: 'edit', data: JSON.stringify({ ...route, enable: false }) })
+    expect(push.error).toHaveBeenCalledWith({ message: 'nginx -t: invalid' })
+    expect(push.success).not.toHaveBeenCalled()
+    expect(statusReads()).toBe(2)
     page.unmount()
   })
 
@@ -4356,12 +4458,20 @@ const loadStatus = async () => {
   if (msg.success && msg.obj) status.value = msg.obj
 }
 
-// Every write ends here. HttpUtils has already toasted a failure; what is
-// left is the soft warnings the server sent and a re-read, so the table and
-// the header always show what is actually applied.
+// Every write ends here. Two shapes of answer:
+// - reload/restart failing comes back success:false with nginx's message in
+//   msg -- HttpUtils has already toasted it.
+// - a saved row the nginx refused comes back success:true with nginxError in
+//   the object: the save happened, so the table re-reads, and nginx's message
+//   is shown instead of "applied".
+// Then the soft warnings, and a re-read, so the table and the header always
+// show what is actually applied.
 const afterWrite = async (msg: Msg<SniApplyResult>) => {
   working.value = false
-  if (msg.success) push.success({ message: i18n.global.t('sni.applied') })
+  if (msg.success) {
+    if (msg.obj?.nginxError) push.error({ message: msg.obj.nginxError })
+    else push.success({ message: i18n.global.t('sni.applied') })
+  }
   for (const w of msg.obj?.warnings ?? []) push.warning({ message: w })
   await Promise.all([loadRoutes(), loadStatus()])
 }
@@ -4453,7 +4563,7 @@ onUnmounted(() => {
 - [ ] **Step 7: 跑测试确认通过**
 
 Run: `npm test -- SniRoutes`
-Expected: 5 个 `✓`，`Test Files 1 passed`。
+Expected: 6 个 `✓`，`Test Files 1 passed`。
 
 - [ ] **Step 8: 接入路由与菜单**
 
