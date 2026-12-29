@@ -50,12 +50,27 @@ FROM alpine:3
 LABEL org.opencontainers.image.authors="alireza7@gmail.com"
 ENV TZ=Asia/Tehran
 WORKDIR /app
+# nginx's pid and log dirs: sui owns them so the master it runs can write
+# them unprivileged (entrypoint.sh hands them over for other SUI_UIDs).
+# /var/lib/nginx ships 0750 nginx:nginx, but nginx opens its compiled-in
+# default error log there before reading the config, and as any other user
+# that alert would be the first line on the panel's status card. Traverse
+# is enough: Alpine's /var/lib/nginx/logs symlinks into /var/log/nginx,
+# which this RUN hands to sui.
 RUN set -ex && apk upgrade --no-cache --scripts=no apk-tools && \
-    apk add --no-cache --upgrade bash ca-certificates nftables su-exec && \
+    apk add --no-cache --upgrade bash ca-certificates nftables su-exec nginx nginx-mod-stream && \
     addgroup -S -g 10001 sui && \
-    adduser -S -u 10001 -G sui -h /app -s /sbin/nologin sui
+    adduser -S -u 10001 -G sui -h /app -s /sbin/nologin sui && \
+    mkdir -p /run/nginx /var/log/nginx && \
+    chown sui:sui /run/nginx /var/log/nginx && \
+    chmod o+x /var/lib/nginx
 COPY --from=backend-builder /app/sui /app/libcronet.so /app/
 COPY entrypoint.sh /app/
+# nginx is the panel's: sui renders /app/nginx.conf from the SNI route table
+# and runs the master as a child process (nginx/manager.go). The placeholder
+# only has to parse until the first apply overwrites it.
+COPY nginx-main.conf /etc/nginx/nginx.conf
+COPY nginx.conf /app/nginx.conf
 
 # Asks the binary, which reads the port the operator actually configured. A
 # check with the port written in here goes red the moment they change it in the

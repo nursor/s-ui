@@ -17,14 +17,18 @@ fi
 #
 # With SUI_UID set, the data directory is handed over first -- it is normally a
 # volume owned by root, and a panel that cannot write its own database is worse
-# than one running with more privilege than it needs.
+# than one running with more privilege than it needs. The paths nginx and the
+# panel write (/app, /run/nginx, /var/log/nginx) go with it, see below.
 if [ -n "$SUI_UID" ]; then
 	SUI_GID="${SUI_GID:-$SUI_UID}"
 	if [ "$(id -u)" != "0" ]; then
 		echo "entrypoint: SUI_UID is set but this container is not running as root; ignoring" >&2
 	else
 		mkdir -p "$DB_FOLDER"
-		chown -R "${SUI_UID}:${SUI_GID}" "$DB_FOLDER" /app/sui /app/libcronet.so 2>/dev/null || true
+		# /app so the panel can replace /app/nginx.conf through a sibling temp
+		# file and a rename (service/sni_apply.go); the nginx dirs so the nginx
+		# it runs can write its pid and logs as this user.
+		chown -R "${SUI_UID}:${SUI_GID}" "$DB_FOLDER" /app /run/nginx /var/log/nginx 2>/dev/null || true
 		echo "entrypoint: dropping to uid ${SUI_UID}:${SUI_GID}"
 		exec su-exec "${SUI_UID}:${SUI_GID}" ./sui
 	fi
