@@ -20,7 +20,7 @@ func sniService(t *testing.T) (*SniService, string) {
 	dir := testnginx.Install(t, testnginx.Foreground)
 	settingTestDB(t)
 	s := NewSniServiceWithManager(nginx.NewManager())
-	t.Cleanup(func() { _ = s.manager.Stop() })
+	t.Cleanup(s.Shutdown)
 	return s, dir
 }
 
