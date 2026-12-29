@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -27,12 +28,20 @@ const (
 	// shuts down fast on SIGTERM -- it drops every stream session at once
 	// -- so anything still alive after this is a hung master.
 	exitWait = 5 * time.Second
-	// stopWait bounds Stop when done has not closed by itself. exitWait
-	// already covers the slow case, so this is a ceiling, not the norm.
-	// Past it Stop kills the group and waits on done with no bound: that
-	// wait is not reachable in practice, since WaitDelay guarantees Wait
-	// returns once the process is gone.
-	stopWait = 7 * time.Second
+	// drainWait bounds how long wait sits on the output pump after Wait has
+	// returned. The pipe's last holder is the last worker, which the group
+	// kill a moment earlier reaches, so the pump ends within milliseconds.
+	// One it cannot reach -- a worker stuck in uninterruptible I/O, its
+	// SIGKILL pending -- holds the pipe until it wakes, and the Stop a
+	// restart begins with must not hang on it.
+	drainWait = 2 * time.Second
+	// stopWait bounds Stop when done has not closed by itself: a hung
+	// master's WaitDelay kill plus the longest pump wait. exitWait already
+	// covers the slow case, so this is a ceiling, not the norm. Past it Stop
+	// kills the group and waits on done with no bound -- a wait of
+	// scheduling slack at most, since WaitDelay guarantees Wait returns
+	// once the process is gone and the pump is bounded by drainWait.
+	stopWait = exitWait + drainWait
 )
 
 // Status is what the SNI page shows.
@@ -47,11 +56,11 @@ type Status struct {
 	LastOutput        []string `json:"lastOutput"`
 }
 
-// ringBuffer keeps the tail of nginx's output. It is the io.Writer the
-// process's stdout and stderr are pumped through. With both set to the same
-// writer exec dedups them into one pipe and one copying goroutine, and the
-// exec.Cmd docs promise at most one goroutine writes at a time; the mutex
-// stays because an io.Writer does not control its callers.
+// ringBuffer keeps the tail of nginx's output. It is the io.Writer the pump
+// in Start copies the process's stdout and stderr into, through one pipe
+// for both, so one pump writes per run. The mutex stays because an
+// io.Writer does not control its callers: a pump that wait gave up on --
+// drainWait -- can outlive its run and write alongside the next run's.
 type ringBuffer struct {
 	mu      sync.Mutex
 	pending []byte
@@ -195,7 +204,7 @@ func (m *Manager) Test() error {
 }
 
 // Start runs nginx in the foreground. The master becomes its own process
-// group so Stop can take the workers down with it.
+// group so the workers can be taken down with it.
 func (m *Manager) Start() error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
@@ -210,6 +219,10 @@ func (m *Manager) Start() error {
 	if m.running {
 		return ErrAlreadyRunning
 	}
+	pr, pw, err := os.Pipe()
+	if err != nil {
+		return fmt.Errorf("starting nginx: %w", err)
+	}
 	ctx, cancel := context.WithCancel(context.Background())
 	cmd := exec.CommandContext(ctx, m.binPath, "-g", "daemon off;")
 	setProcessGroup(cmd)
@@ -218,26 +231,60 @@ func (m *Manager) Start() error {
 	// leaves behind go on holding the port.
 	cmd.Cancel = func() error { return terminateCommand(cmd) }
 	cmd.WaitDelay = exitWait
-	cmd.Stdout = m.out
-	cmd.Stderr = m.out
+	// Output goes through a pipe this process owns rather than an io.Writer.
+	// For a writer exec opens a pipe of its own and Wait sits on the copying
+	// goroutine until every holder of the write end is gone -- and the
+	// workers nginx forks inherit it. A master killed with SIGKILL was
+	// reported only when WaitDelay closed that pipe, five seconds on, and a
+	// restart inside the window raced the orphans for the port. With an
+	// *os.File there is no goroutine and nothing for Wait to drain; the
+	// pump below is ours, and wait bounds it.
+	cmd.Stdout, cmd.Stderr = pw, pw
 	if err := cmd.Start(); err != nil {
+		_ = pw.Close()
+		_ = pr.Close()
 		cancel()
 		return fmt.Errorf("starting nginx: %w", err)
 	}
+	// The parent's copy of the write end must go, or the pump never sees EOF.
+	_ = pw.Close()
+	pumpDone := make(chan struct{})
+	go func() {
+		defer close(pumpDone)
+		// A read error only means the pipe is gone; ringBuffer.Write splits
+		// lines as they arrive, so what was read is in the ring.
+		_, _ = io.Copy(m.out, pr)
+		_ = pr.Close()
+	}()
 	m.cmd, m.cancel = cmd, cancel
 	m.done = make(chan struct{})
 	m.running, m.stopping = true, false
 	m.pid, m.pgid = cmd.Process.Pid, cmd.Process.Pid
 	m.startedAt = time.Now()
 	m.lastExitError = ""
-	go m.wait(cmd, m.done)
+	go m.wait(cmd, m.done, pumpDone)
 	return nil
 }
 
-// wait reaps the master. It takes the lock only once Wait has returned, so
-// a Stop waiting on done never waits on the lock.
-func (m *Manager) wait(cmd *exec.Cmd, done chan struct{}) {
+// wait reaps the master, clears the group it left behind and records the
+// exit. It takes the lock only for the record -- never around Wait or the
+// pump -- so a Stop waiting on done never waits on the lock.
+func (m *Manager) wait(cmd *exec.Cmd, done chan struct{}, pumpDone <-chan struct{}) {
 	err := cmd.Wait()
+	// Only orphans can be left in the group: on a stop the master exits
+	// last, after its workers; on a crash the workers outlive it and keep
+	// the port. Killing them is what Stop would do next anyway, and here it
+	// means done closes only once the port is on its way out. The group id
+	// is the master's pid, which Wait has just reaped: a reused pid would
+	// have to be allocated within the microseconds since.
+	killGroup(cmd.Process.Pid)
+	// The pipe's last holder is the last worker, so the pump's EOF is the
+	// workers' exit -- and the dying words are in by then. drainWait is the
+	// ceiling, for a worker the kill could not reach.
+	select {
+	case <-pumpDone:
+	case <-time.After(drainWait):
+	}
 	m.mu.Lock()
 	m.running = false
 	stopping := m.stopping
@@ -248,12 +295,6 @@ func (m *Manager) wait(cmd *exec.Cmd, done chan struct{}) {
 		m.pid, m.pgid, m.startedAt = 0, 0, time.Time{}
 	}
 	m.mu.Unlock()
-	if !stopping {
-		// Workers outlive a master that died on its own and keep the port:
-		// the next Start would fail on bind. On a stop the group kill is
-		// Stop's job.
-		killGroup(cmd.Process.Pid)
-	}
 	close(done)
 }
 
@@ -267,6 +308,9 @@ func (m *Manager) exitErrorLocked(err error) string {
 	}
 	if m.stopping {
 		// exitWait passed with nginx still alive, and it had to be killed.
+		// ErrWaitDelay guards a shape the stdio no longer has -- with an
+		// *os.File there is no copying goroutine to overrun it -- and would
+		// come back if stdio ever returned to an io.Writer.
 		if killedBySigkill(err) || errors.Is(err, exec.ErrWaitDelay) {
 			return fmt.Sprintf("nginx %s 内未退出，已强制结束", exitWait)
 		}
@@ -299,12 +343,12 @@ func (m *Manager) Reload() error {
 	return nil
 }
 
-// Stop terminates nginx and waits until it is gone. It answers nil when
-// nginx is not running, and concurrent callers are fine: the later ones
-// either wait on the same done or find nothing running. The one that finds
-// nothing running returns before the first caller's group kill and before
-// stopping clears, so a Start from it right away can still get
-// ErrStopping -- a window of microseconds, not worth a second wait.
+// Stop terminates nginx and waits until it is gone, workers included. It
+// answers nil when nginx is not running, and concurrent callers are fine:
+// the later ones either wait on the same done or find nothing running. The
+// one that finds nothing running returns before the first caller's cleanup
+// -- and before stopping clears, so a Start from it right away can still
+// get ErrStopping: a window of microseconds, not worth a second wait.
 func (m *Manager) Stop() error {
 	if !m.available {
 		return m.unavailableErr()
@@ -322,14 +366,11 @@ func (m *Manager) Stop() error {
 	select {
 	case <-done:
 	case <-time.After(stopWait):
+		// WaitDelay and drainWait bound wait at exactly stopWait, so done
+		// is about to close; the kill is for the case that says otherwise.
 		killGroup(pgid)
 		<-done
 	}
-	// exitWait kills the master only; its workers share its process group
-	// and survive it, still holding the port. On the normal path the group
-	// is already empty. pgid is the master's pid, which Wait has reaped: a
-	// reused pid would have to be allocated within the microseconds since.
-	killGroup(pgid)
 
 	m.mu.Lock()
 	if m.done == done {

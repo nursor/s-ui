@@ -20,11 +20,15 @@ const (
 	// shutdown, and takes SIGHUP -- the reload signal -- without dying, like
 	// a master that re-read its config (ignored, not trapped: a trap would
 	// interrupt `wait`, and the script would run off its end and exit). The
-	// sleep stands in for a worker; it must not hold the script's stdout, or
-	// Wait would sit on the pipe after the master is gone.
+	// sleep stands in for a worker, running detached from the output; Orphan
+	// is the one whose worker holds it, the way nginx's workers really do.
 	Foreground = "trap '' HUP\ntrap 'exit 0' TERM\necho started\nsleep 30 >/dev/null 2>&1 &\nwait\n"
 	// Stubborn ignores SIGTERM -- the case WaitDelay's kill exists for.
 	Stubborn = "trap '' HUP\ntrap '' TERM\necho started\nsleep 30 >/dev/null 2>&1 &\nwait\n"
+	// Orphan is Foreground with the worker holding the script's stdout, the
+	// way nginx's workers hold the master's: a master killed with SIGKILL
+	// leaves them behind, and Wait used to sit on the pipe they inherit.
+	Orphan = "trap '' HUP\ntrap 'exit 0' TERM\necho started\nsleep 30 &\nwait\n"
 )
 
 // Install writes the fake binary and its body into a fresh directory, puts

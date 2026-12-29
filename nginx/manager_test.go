@@ -33,12 +33,19 @@ func waitUntil(cond func() bool) bool {
 }
 
 func outputHas(m *Manager, line string) bool {
+	return outputCount(m, line) > 0
+}
+
+// outputCount counts the lines equal to line; the ring buffer spans runs,
+// so a second run's "started" makes two.
+func outputCount(m *Manager, line string) int {
+	n := 0
 	for _, l := range m.LastOutput(50) {
 		if l == line {
-			return true
+			n++
 		}
 	}
-	return false
+	return n
 }
 
 // groupGone reports whether nothing is left in the process group, the
@@ -161,6 +168,56 @@ func TestManagerStopKillsAStubbornMaster(t *testing.T) {
 	// Only the group SIGKILL clears the sleep the script left behind.
 	if !waitUntil(func() bool { return groupGone(pgid) }) {
 		t.Errorf("process group %d survived Stop", pgid)
+	}
+}
+
+func TestManagerNoticesAKilledMasterWhileAWorkerHoldsThePipe(t *testing.T) {
+	m, _ := testManager(t, testnginx.Orphan)
+	if err := m.Start(); err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	t.Cleanup(func() { _ = m.Stop() })
+	if !waitUntil(func() bool { return outputHas(m, "started") }) {
+		t.Fatalf("nginx never started: %v", m.LastOutput(50))
+	}
+	m.mu.Lock()
+	pid, pgid := m.pid, m.pgid
+	m.mu.Unlock()
+
+	// Only the master dies; the worker lives on, holding the pipe -- and for
+	// a real nginx the port. This is `kill -9` on the master from outside.
+	if err := syscall.Kill(pid, syscall.SIGKILL); err != nil {
+		t.Fatal(err)
+	}
+	// Noticed at once, not when WaitDelay gives up on the pipe.
+	if !waitUntil(func() bool { return !m.Running() }) {
+		t.Fatalf("the kill was not noticed within 2s: %+v", m.Status())
+	}
+	st := m.Status()
+	if !strings.Contains(st.LastExitError, "signal: killed") || !strings.Contains(st.LastExitError, "started") {
+		t.Errorf("exit report lacks the signal or the last output: %q", st.LastExitError)
+	}
+	// The worker went with the group, and done waited for it.
+	if !waitUntil(func() bool { return groupGone(pgid) }) {
+		t.Errorf("process group %d survived the crash", pgid)
+	}
+
+	// A restart right after finds the port free, and a stop with the worker
+	// holding the pipe no longer sits out the exit delay either. The second
+	// "started" is the readiness signal: Start sets pid itself, so Status
+	// would answer with it before the master has run a single line.
+	if err := m.Start(); err != nil {
+		t.Fatalf("Start after the crash: %v", err)
+	}
+	if !waitUntil(func() bool { return outputCount(m, "started") == 2 }) {
+		t.Fatal("the restart never came up")
+	}
+	begin := time.Now()
+	if err := m.Stop(); err != nil {
+		t.Fatalf("Stop: %v", err)
+	}
+	if elapsed := time.Since(begin); elapsed > 2*time.Second {
+		t.Errorf("Stop took %s with a worker holding the pipe, want well under the %s exit delay", elapsed, exitWait)
 	}
 }
 
